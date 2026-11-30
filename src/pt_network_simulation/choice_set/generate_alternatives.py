@@ -289,7 +289,7 @@ def trip_candidates(trip_id, origin, destination, depart_dt, access_mode, egress
 		otp_url=request["otp_url"],
 		request_timeout=request["request_timeout"],
 		print_query=request.get("print_query", False),
-		#TODO: decide on debug_profile. Currently default ("LIST_ALL")
+		debug_profile=settings["debug_profile"],
 	)
 	trip_query = dict(origin=origin, destination=destination, depart_dt=depart_dt,
 		access_mode=access_mode, egress_mode=egress_mode)

@@ -7,6 +7,7 @@
   },
   "choice_set": {
     "search_window": "PT60M",
+    "debug_profile": "LIST_ALL",
     "alternative_key": "routes_stops",
     "exclude_stops": {
       "steps": [

@@ -1,24 +1,37 @@
-import requests
-from requests.exceptions import Timeout, RequestException
 import json
+import re
 import threading
 import textwrap
-import pandas as pd
+from typing import Any, Optional
+
 import numpy as np
-from typing import Optional, Any
-from .parser import json_to_df, deduplicate_itineraries
+import pandas as pd
+import requests
+from requests.exceptions import RequestException, Timeout
+
+from .errors import OtpConnectionError, OtpResponseError, OtpTimeoutError
+from .parser import STREET_MODES, deduplicate_itineraries, json_to_df, plan_connection
 
 # Transit modes queried when the caller gives no modes_json
 DEFAULT_TRANSIT_MODES = ("SUBWAY", "BUS", "TRAM", "RAIL", "S_TRAIN")
 
-# Non-transit OTP leg modes (OTP's Mode enum)
-STREET_MODES = {"WALK", "BICYCLE", "CAR", "CARPOOL"}
+# Itinerary filter debug profiles OTP accepts (itineraryFilter.itineraryFilterDebugProfile)
+DEBUG_PROFILES = ("LIST_ALL", "OFF", "LIMIT_TO_SEARCH_WINDOW", "LIMIT_TO_NUMBER_OF_ITINERARIES")
+
+# An OTP transit mode name; validated before it is interpolated into a query string
+_IDENTIFIER = re.compile(r"^[A-Z][A-Z0-9_]*$")
 
 # Per-thread trace ID (e.g. "trip_id=123"), sent as X-Correlation-ID so OTP's log lines name their trip.
 # Requires server.traceParameters in router-config.json.
 trace = threading.local()
 
 def get_response(url, query, variables, timeout=60):
+	"""POST a GraphQL query to OTP and return the parsed JSON body.
+
+	Raises OtpTimeoutError, OtpConnectionError or OtpResponseError (all OtpError), each
+	naming the URL that failed; a 200 carrying an HTML error page is reported as such
+	instead of failing later inside a JSON parse.
+	"""
 	trace_id = getattr(trace, "id", None)
 	try:
 		response = requests.post(
@@ -31,16 +44,113 @@ def get_response(url, query, variables, timeout=60):
 			timeout=timeout
 		)
 	except Timeout as exc:
-		raise TimeoutError(f"OTP request timed out after {timeout} seconds.") from exc
+		raise OtpTimeoutError(f"OTP request to {url} timed out after {timeout} seconds.") from exc
 	except RequestException as exc:
-		raise ConnectionError(f"OTP request failed: {exc}") from exc
+		raise OtpConnectionError(f"OTP request to {url} failed: {exc}") from exc
+
+	body = _excerpt(getattr(response, "text", ""))
 	if response.status_code != 200:
-		raise Exception(response.text)
+		raise OtpResponseError(
+			f"OTP returned HTTP {response.status_code} for {url}: {body}",
+			url=url, status_code=response.status_code, body=body,
+		)
+	try:
+		response_data = response.json()
+	except ValueError as exc:
+		raise OtpResponseError(
+			f"OTP returned a body that is not JSON (HTTP 200) for {url}: {body}",
+			url=url, status_code=response.status_code, body=body,
+		) from exc
+	if not isinstance(response_data, dict):
+		raise OtpResponseError(
+			f"OTP returned a JSON {type(response_data).__name__} instead of an object for {url}",
+			url=url, status_code=response.status_code, body=body,
+		)
 	# Parsed once here; callers get the dict
-	response_data = response.json()
-	if "errors" in response_data:
-		raise Exception(response_data["errors"])
+	if response_data.get("errors"):
+		raise OtpResponseError(
+			f"OTP rejected the query for {url}: {_graphql_messages(response_data['errors'])}",
+			url=url, status_code=response.status_code, body=body,
+		)
 	return response_data
+
+
+def _excerpt(text, limit=300):
+	"""A single-line, length-capped excerpt of a response body, for error messages."""
+	flat = " ".join(str(text or "").split())
+	return flat if len(flat) <= limit else flat[:limit] + "..."
+
+
+def _graphql_messages(errors):
+	"""The messages of a GraphQL errors list, joined for one-line reporting."""
+	if isinstance(errors, dict):
+		errors = [errors]
+	return "; ".join(str(error.get("message", error)) if isinstance(error, dict) else str(error)
+		for error in errors or [])
+
+
+def _validate_depart_dt(depart_dt):
+	"""depart_dt as a tz-aware pd.Timestamp.
+
+	A naive timestamp is refused: it is sent without a UTC offset, so OTP reads it in
+	the server's zone and every itinerary lands in the wrong part of the day.
+	"""
+	ts = pd.Timestamp(depart_dt)
+	if pd.isna(ts):
+		raise ValueError(f"depart_dt must be a timestamp, got {depart_dt!r}")
+	if ts.tzinfo is None:
+		raise ValueError(
+			f"depart_dt must be timezone-aware, got naive {depart_dt!r}; "
+			"e.g. pd.Timestamp('2026-05-05T08:00', tz='Europe/Copenhagen')")
+	return ts
+
+
+def _validate_timeout(timeout):
+	if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or timeout <= 0:
+		raise ValueError(f"timeout must be a positive number of seconds, got {timeout!r}")
+	return timeout
+
+
+def _validate_search_window(search_window):
+	"""search_window unchanged, or None; raises if it is not a positive ISO 8601 duration."""
+	if search_window is None:
+		return None
+	try:
+		delta = pd.Timedelta(search_window)
+	except (ValueError, TypeError) as exc:
+		raise ValueError(
+			f"search_window must be an ISO 8601 duration such as 'PT60M', got {search_window!r}") from exc
+	if delta <= pd.Timedelta(0):
+		raise ValueError(f"search_window must be positive, got {search_window!r}")
+	return search_window
+
+
+def _page_info_of(response_data):
+	"""pageInfo of a plan response; missing means the response cannot be paged."""
+	page_info = plan_connection(response_data).get("pageInfo")
+	if not isinstance(page_info, dict):
+		raise OtpResponseError(
+			"OTP response has no data.planConnection.pageInfo, so it cannot be paged",
+			body=_excerpt(response_data))
+	return page_info
+
+
+def _search_window_used(page_info):
+	"""pageInfo.searchWindowUsed as a Timedelta; OTP leaves it out when it did not page."""
+	used = page_info.get("searchWindowUsed")
+	if not used:
+		return pd.Timedelta(0)
+	try:
+		return pd.Timedelta(used)
+	except (ValueError, TypeError) as exc:
+		raise OtpResponseError(
+			f"OTP returned an unreadable pageInfo.searchWindowUsed: {used!r}") from exc
+
+
+def _validate_coordinate(lat, lon):
+	for name, value, low, high in (("latitude", lat, -90, 90), ("longitude", lon, -180, 180)):
+		if isinstance(value, bool) or not isinstance(value, (int, float)) or not low <= value <= high:
+			raise ValueError(f"{name} must be a number in [{low}, {high}], got {value!r}")
 
 
 # If user want
@@ -61,10 +171,15 @@ def print_for_graphiql(query, variables):
 
 # OTP PlanLocationInput values for a query's origin/destination
 def coordinate_location(lat: float, lon: float) -> dict:
+	"""An OTP PlanLocationInput for a coordinate; a swapped or out-of-range value raises."""
+	_validate_coordinate(lat, lon)
 	return {"coordinate": {"latitude": lat, "longitude": lon}}
 
 
 def stop_location(stop_id: str) -> dict:
+	"""An OTP PlanLocationInput for a stop's GTFS id."""
+	if not isinstance(stop_id, str) or not stop_id.strip():
+		raise ValueError(f"stop_id must be a non-empty GTFS id string, got {stop_id!r}")
 	return {"stopLocation": {"stopLocationId": stop_id}}
 
 
@@ -97,7 +212,14 @@ def graphql_json_request(
 		timeout: int = 60,
 		direct: Optional[list] = None,
 		debug_profile: str = "LIST_ALL",
-) -> requests.Response:
+) -> dict:
+	"""One planConnection query; returns OTP's parsed JSON body."""
+	depart_dt = _validate_depart_dt(depart_dt)
+	timeout = _validate_timeout(timeout)
+	search_window = _validate_search_window(search_window)
+	if debug_profile not in DEBUG_PROFILES:
+		raise ValueError(
+			f"debug_profile must be one of {', '.join(DEBUG_PROFILES)}, got {debug_profile!r}")
 	# Determine which optional features are being used
 	has_pagination = any(x is not None for x in [before, last, after, first])
 	has_search_window = search_window is not None
@@ -115,6 +237,9 @@ def graphql_json_request(
 	# Reluctance per OTP transit mode name; modes left out get 1, OTP's default
 	transit_reluctances = transit_reluctances or {}
 	transit_modes = modes_json if modes_json is not None else [{"mode": mode} for mode in DEFAULT_TRANSIT_MODES]
+	for entry in transit_modes:
+		if not isinstance(entry, dict) or not isinstance(entry.get("mode"), str) or not _IDENTIFIER.match(entry["mode"]):
+			raise ValueError(f"modes_json entries must be {{'mode': '<OTP mode>'}} dicts, got {entry!r}")
 
 	# Build variables dict
 	variables = {
@@ -348,7 +473,16 @@ def load_all_candidates(origin: dict,
 		DataFrame with columns: iteration_id, leg_id, start_trip, end_trip, mode,
 		route_short_name, distance_km, duration_min, and other leg attributes.
 	"""
-	# Same query for every page; only the pagination cursor/count differs
+	depart_dt = _validate_depart_dt(depart_dt)
+	search_window = _validate_search_window(search_window)
+	if search_window is None:
+		raise ValueError(
+			"search_window is required when paging over a window; pass an ISO 8601 duration such as 'PT60M'")
+	if isinstance(max_itinerary_candidates, bool) or not isinstance(max_itinerary_candidates, int) \
+			or max_itinerary_candidates < 1:
+		raise ValueError(
+			f"max_itinerary_candidates must be a positive integer, got {max_itinerary_candidates!r}")
+	# Same query for every page
 	request_kwargs = dict(
 		origin=origin,
 		destination=destination,
@@ -387,15 +521,15 @@ def load_all_candidates(origin: dict,
 	first_response_data = response_data
 	# Searched so far: from depart_dt, each page's searchWindowUsed further. Paging stops once it
 	# covers the window (itinerary starts rarely fall exactly on its edge)
-	covered_end = depart_dt + pd.Timedelta(response_data["data"]["planConnection"]["pageInfo"]["searchWindowUsed"])
+	covered_end = depart_dt + pd.Timedelta(_search_window_used(_page_info_of(response_data)))
 
-	n_forward = len(response_data["data"]["planConnection"]["edges"])
-	hasNextPage = response_data["data"]["planConnection"]["pageInfo"]["hasNextPage"]
+	n_forward = len(plan_connection(response_data).get("edges") or [])
+	hasNextPage = _page_info_of(response_data).get("hasNextPage", False)
 	while n_forward < max_itinerary_candidates and hasNextPage and covered_end < window_end:
 		if otp_candidates_df.empty:
 			break
 
-		endCursor = response_data["data"]["planConnection"]["pageInfo"]["endCursor"]
+		endCursor = _page_info_of(response_data).get("endCursor")
 		if not endCursor:
 			break
 		# Send forward request to OTP
@@ -411,20 +545,20 @@ def load_all_candidates(origin: dict,
 		otp_candidates_df = pd.concat([otp_candidates_df, otp_candidates_forward_df]).reset_index(drop=True)
 
 		response_data = page_data
-		hasNextPage = response_data["data"]["planConnection"]["pageInfo"]["hasNextPage"]
-		n_forward += len(response_data["data"]["planConnection"]["edges"])
-		covered_end += pd.Timedelta(response_data["data"]["planConnection"]["pageInfo"]["searchWindowUsed"])
+		hasNextPage = _page_info_of(response_data).get("hasNextPage", False)
+		n_forward += len(plan_connection(response_data).get("edges") or [])
+		covered_end += pd.Timedelta(_search_window_used(_page_info_of(response_data)))
 
 	response_data = first_response_data
 	covered_start = depart_dt
 	n_backward = 0
-	hasPreviousPage = response_data["data"]["planConnection"]["pageInfo"]["hasPreviousPage"]
+	hasPreviousPage = _page_info_of(response_data).get("hasPreviousPage", False)
 
 	while n_backward < max_itinerary_candidates and hasPreviousPage and covered_start > window_start:
 		if otp_candidates_df.empty:
 			break
 
-		startCursor = response_data["data"]["planConnection"]["pageInfo"]["startCursor"]
+		startCursor = _page_info_of(response_data).get("startCursor")
 		if not startCursor:
 			break
 
@@ -440,9 +574,9 @@ def load_all_candidates(origin: dict,
 		otp_candidates_df = pd.concat([otp_candidates_backward_df, otp_candidates_df]).reset_index(drop=True)
 
 		response_data = page_data
-		hasPreviousPage = response_data["data"]["planConnection"]["pageInfo"]["hasPreviousPage"]
-		n_backward += len(response_data["data"]["planConnection"]["edges"])
-		covered_start -= pd.Timedelta(response_data["data"]["planConnection"]["pageInfo"]["searchWindowUsed"])
+		hasPreviousPage = _page_info_of(response_data).get("hasPreviousPage", False)
+		n_backward += len(plan_connection(response_data).get("edges") or [])
+		covered_start -= pd.Timedelta(_search_window_used(_page_info_of(response_data)))
 
 	otp_candidates_df = deduplicate_itineraries(otp_candidates_df)
 
@@ -472,6 +606,8 @@ def request_direct_leg(
 	Query OTP once for street-only (WALK/CAR) itineraries, without transit. Returns every
 	direct itinerary OTP finds (e.g. both riding and walking a bike).
 	"""
+	if not isinstance(direct_mode, str) or not _IDENTIFIER.match(direct_mode):
+		raise ValueError(f"direct_mode must be an OTP street mode such as 'WALK' or 'CAR', got {direct_mode!r}")
 	response_data = graphql_json_request(
 		origin=origin,
 		destination=destination,
@@ -492,6 +628,8 @@ def request_direct_leg(
 #This is because RAIL, TRAM and SUBWAY do not have route names in TU
 def get_all_routes_for_mode(mode: str, url: str = "http://localhost:8080/otp/gtfs/v1") -> list:
 	"""Fetch all available route shortNames for a specific mode from OTP."""
+	if not isinstance(mode, str) or not _IDENTIFIER.match(mode):
+		raise ValueError(f"mode must be an OTP transit mode name such as 'BUS', got {mode!r}")
 	query = """
     query {
       routes(transportModes: [%s]) {
@@ -500,8 +638,10 @@ def get_all_routes_for_mode(mode: str, url: str = "http://localhost:8080/otp/gtf
     }
     """ % mode
 	data = get_response(url, query, {})
+	# routes is null when nothing serves the mode
+	routes = (data.get("data") or {}).get("routes") or []
 	return [
-		r["shortName"] for r in data.get("data", {}).get("routes", [])
+		r["shortName"] for r in routes
 		if r.get("shortName")
 	]
 
@@ -510,13 +650,18 @@ def get_stops_by_bbox_query(lat: float,
                             lon: float,
                             bbox_buffer_m: int,
                             otp_url = "http://localhost:8080/otp/gtfs/v1"):
+	"""Stops within bbox_buffer_m of (lat, lon)."""
+	_validate_coordinate(lat, lon)
 	if bbox_buffer_m <= 0:
 		raise ValueError(f"bbox_buffer_m must be positive, got {bbox_buffer_m}")
 
+	cos_lat = abs(np.cos(np.radians(lat)))
+	if cos_lat < 1e-6:
+		raise ValueError(f"a longitude buffer is undefined at latitude {lat}; query nearer the equator")
 	maxLat = lat + bbox_buffer_m / 111320
 	minLat = lat - bbox_buffer_m / 111320
-	maxLon = lon + bbox_buffer_m / (111320 * np.abs(np.cos(np.radians(lat))))
-	minLon = lon - bbox_buffer_m / (111320 * np.abs(np.cos(np.radians(lat))))
+	maxLon = lon + bbox_buffer_m / (111320 * cos_lat)
+	minLon = lon - bbox_buffer_m / (111320 * cos_lat)
 	query = """
     query GetStopsByBbox($maxLat: Float!, $minLat: Float!, $maxLon: Float!, $minLon: Float!) {
     stopsByBbox(

@@ -86,10 +86,10 @@ def _used_ids(legs, columns):
 
 
 def _named_ids(legs, ids):
-	"""ids as "name (id)", comma-separated, names looked up in legs."""
+	"""ids as "name (id)", comma-separated; an id with no name in legs is printed bare."""
 	names = {**dict(zip(legs["route_gtfs_id"], legs["route_short_name"])),
 		**dict(zip(legs["from_gtfs_id"], legs["from"])), **dict(zip(legs["to_gtfs_id"], legs["to"]))}
-	return ", ".join(f"{names[id_]} ({id_})" for id_ in ids)
+	return ", ".join(f"{names.get(id_) or id_} ({id_})" for id_ in ids)
 
 # Per kind of exclude round: the transit-leg columns its ids are drawn from, and the query argument they go to
 EXCLUDE_KINDS = {
@@ -242,7 +242,10 @@ def build_choice_set(trip_id, candidates, key_columns, depart_dt, chosen_legs=No
 		starts = pd.to_datetime(candidates.groupby("iteration_id")["start_trip"].first(), utc=True)
 		# Minutes between each leg and the previous one's end, summed per itinerary
 		legs = candidates.sort_values(["iteration_id", "leg_id"])
-		waits = (legs["start_leg"] - legs.groupby("iteration_id")["end_leg"].shift()).groupby(legs["iteration_id"]).sum() / 60000
+		waits = (
+			otp.parser.leg_times_millis(legs["start_leg"])
+			- otp.parser.leg_times_millis(legs.groupby("iteration_id")["end_leg"].shift())
+		).groupby(legs["iteration_id"]).sum() / 60000
 		itineraries = pd.DataFrame({"key": pd.Series(_itinerary_keys(candidates, key_columns))})
 		itineraries["gap"] = (starts - pd.to_datetime(depart_dt, utc=True)).abs().dt.total_seconds() / 60
 		itineraries["wait"] = waits
@@ -289,7 +292,7 @@ def trip_candidates(trip_id, origin, destination, depart_dt, access_mode, egress
 		otp_url=request["otp_url"],
 		request_timeout=request["request_timeout"],
 		print_query=request.get("print_query", False),
-		debug_profile=settings["debug_profile"],
+		debug_profile=settings.get("debug_profile", "LIST_ALL"),
 	)
 	trip_query = dict(origin=origin, destination=destination, depart_dt=depart_dt,
 		access_mode=access_mode, egress_mode=egress_mode)
@@ -348,7 +351,12 @@ def print_choice_set(trip_choice_set):
 	legs = legs.sort_values(["search_round", "alt_id", "leg_id"], na_position="first")
 	for alt_id, alt_legs in legs.groupby("alt_id", sort=False):
 		first = alt_legs.iloc[0]
-		stage = "chosen" if alt_id == 0 else f"round {int(first['search_round'])}, {first['search_variation']}"
+		if alt_id == 0:
+			stage = "chosen"
+		elif pd.isna(first["search_round"]):
+			stage = "round not recorded"
+		else:
+			stage = f"round {int(first['search_round'])}, {first['search_variation']}"
 		print(f"alt_id {alt_id}, line_group {first['line_group']}, route_group {first['route_group']} ({stage}):")
 		wait = round(alt_legs["waitingtime"].sum(), 1)
 		transit = alt_legs.loc[~alt_legs["mode"].isin(STREET_MODES), "duration_min"].sum()

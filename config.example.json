@@ -1,4 +1,7 @@
 {
+  "run": {
+    "max_workers": 4
+  },
   "request": {
     "otp_url": "http://localhost:8080/otp/gtfs/v1",
     "max_itinerary_candidates": 30,

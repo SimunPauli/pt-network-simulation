@@ -137,7 +137,7 @@ def main():
 		route_sets[name] = sorted(sets, key=lambda s: sorted(s))
 		print(f"{name}: {len(o)} origin routes, {len(d)} destination routes, {len(sets)} oracle queries", flush=True)
 
-	with ThreadPoolExecutor(max_workers=config["run"]["max_workers"]) as pool:
+	with ThreadPoolExecutor(max_workers=config.get("run", {}).get("max_workers", 1)) as pool:
 		prod_futures = {name: pool.submit(production, name, *od, config) for name, od in ODS.items()}
 		oracle_futures = {name: [(s, pool.submit(oracle_query, *ODS[name], s, config)) for s in sets]
 			for name, sets in route_sets.items()}

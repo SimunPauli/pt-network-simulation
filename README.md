@@ -26,6 +26,13 @@ repository's Releases for the latest).
 
 While developing it alongside a survey adapter: `pip install -e ../pt-network-simulation`.
 
+The tests need no OTP server (they use synthetic plan responses):
+
+```bash
+pip install -e ".[dev]"
+pytest
+```
+
 ## Usage
 
 ```python
@@ -51,8 +58,9 @@ choice_sets = generate_choice_sets([trip, ...], config, max_workers=8)
 print(choice_set_summary(choice_sets))
 ```
 
-The package is a library with no command line: each survey writes its own adapter that turns its trips (and
-chosen itineraries, if any) into `trip_choice_set` arguments.
+The package is a library: each survey writes its own adapter that turns its trips (and chosen itineraries, if
+any) into `trip_choice_set` arguments. Its only command line is the config check (`ptnet-check`, or
+`python -m pt_network_simulation.check`), described under "Check a config".
 
 ### `trip_choice_set(trip_id, origin, destination, depart_dt, access_mode, egress_mode, config, chosen_legs=None)`
 
@@ -111,16 +119,51 @@ OTP's stay-seated (interlined) legs are merged into one leg.
 output (its choice set and alternative count) is printed in trip order, not interleaved. A trip that raises is
 printed as skipped and left out. Each trip's OTP requests carry the correlation ID `trip_id=<trip_id>`.
 
+### Errors
+
+A request that fails raises an `OtpError`: `OtpTimeoutError` (also a builtin `TimeoutError`),
+`OtpConnectionError` (also a `ConnectionError`) or `OtpResponseError` for a non-200 status, a body that is not
+JSON, or an OTP `errors` payload. `OtpResponseError` carries `status_code`, `url` and a short `body` excerpt, so
+a proxy's HTML page is readable in the message instead of a traceback from a JSON parse.
+
+Arguments that cannot be right are refused before anything is sent, with a `ValueError` naming the argument: a
+naive `depart_dt`, a non-positive `timeout`, an unparsable `search_window`, an unknown `debug_profile`, a
+malformed `modes_json` entry, and a latitude/longitude outside its range.
+
 ### `choice_set_summary(choice_sets, groups=None)`
 
 One row for all trips plus, given `groups` (a Series `trip_id` → label), one per label: `trips`,
 `covered`/`coverage_share` (empty without a `coverage` column), `no_otp_itinerary` (trips with no OTP
 transit itinerary), and the mean and 0–100th percentiles of alternatives besides the chosen per trip.
 
+## Check a config
+
+`ptnet-check` (or `python -m pt_network_simulation.check`) validates a config before a run, names every key at
+fault, and prints what a trip will query:
+
+```bash
+python -m pt_network_simulation.check config.json --probe
+```
+
+```
+config OK: config.json
+  OTP: http://localhost:8080/otp/gtfs/v1 (timeout 60 s, at most 30 itineraries per query)
+  search window PT60M around depart_dt, alternative key routes_stops, debug profile LIST_ALL
+  re-query rounds: stops 8, routes 8, fixed costs 0, random costs 5, only modes 2, targeted 15
+  40 OTP queries per trip (plain + direct walk + rounds), 4 trip(s) at a time
+```
+
+`--probe` also asks OTP for its root type, so a wrong `request.otp_url` fails here instead of at the first trip.
+`--json` prints the same result for scripts. Exit codes: `0` valid (and reachable, with `--probe`), `2` invalid
+config, `1` OTP unreachable.
+
+The library exposes the same validation: `load_config(path)` reads a config and `validate_config(config)`
+checks one already loaded; both raise `ConfigError` listing every problem.
+
 ## Configuration
 
 A JSON config with two sections; `config.example.json` has the settings used for TU. All keys are required
-except `request.print_query`.
+except `request.print_query`, `choice_set.debug_profile` and the optional `run` section.
 
 | Key | Description |
 |-----|-------------|
@@ -128,8 +171,9 @@ except `request.print_query`.
 | `request.max_itinerary_candidates` | Maximum number of OTP itineraries to fetch per query |
 | `request.request_timeout` | HTTP timeout in seconds for OTP requests |
 | `request.print_query` | Optional, default `false`: print every query and its variables, ready to paste into GraphiQL |
+| `run.max_workers` | Optional, default 1: trips `examples/synthetic_od_check.py` runs at a time. `generate_choice_sets` takes its own `max_workers` argument |
 | `choice_set.search_window` | ISO 8601 duration: time window searched around `depart_dt` |
-| `choice_set.debug_profile` | OTP's itinerary filter debug profile for every query: `LIST_ALL` (also the itineraries OTP's filters remove, tagged in `system_notice_tag`), `OFF` (only those OTP keeps), `LIMIT_TO_SEARCH_WINDOW` (as `LIST_ALL`, within the search window OTP used) or `LIMIT_TO_NUMBER_OF_ITINERARIES` (OTP's first ones, removed included; not meant for paging) |
+| `choice_set.debug_profile` | Optional, default `LIST_ALL`. OTP's itinerary filter debug profile for every query: `LIST_ALL` (also the itineraries OTP's filters remove, tagged in `system_notice_tag`), `OFF` (only those OTP keeps), `LIMIT_TO_SEARCH_WINDOW` (as `LIST_ALL`, within the search window OTP used) or `LIMIT_TO_NUMBER_OF_ITINERARIES` (OTP's first ones, removed included; not meant for paging) |
 | `choice_set.alternative_key` | What makes two itineraries the same alternative, compared over transit legs in order: `routes` (mode + route name), `routes_stops` (also boarding/alighting stop names), `trip` (also departure: every departure is its own alternative). Lines sharing track are separate alternatives, grouped in `line_group` (see "Output"). Of each `alternative_key` group the itinerary with the least gap to the chosen start (or `depart_dt`) plus waiting is kept; the chosen itinerary's group is the chosen itinerary itself |
 | `choice_set.exclude_stops` | Extra alternatives from re-querying with stops excluded: `steps` run in order, each `rounds` queries excluding `stops_per_round` stop ids (no boarding/alighting, passing through allowed) drawn at random from the boarding/alighting stops of the chosen itinerary and all candidates so far, drawn anew each round but never a set of stops an earlier round excluded (across steps); a round with no such set left is skipped. Draws are seeded per trip by `seed` and `trip_id`, so runs are reproducible. `steps: []` disables it |
 | `choice_set.exclude_routes` | As `exclude_stops`, with routes, run after the stop rounds: `steps` of `rounds` queries, each excluding `routes_per_round` route ids (their trips are not used at all) drawn from the routes of the chosen itinerary and all candidates so far. `steps: []` disables it |

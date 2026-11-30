@@ -73,13 +73,13 @@ The chosen itinerary becomes `alt_id` 0. Columns:
   ranked by their gap to it instead of to `depart_dt`).
 - If any leg is transit (a mode not in `otp.client.STREET_MODES`): `iteration_id` (one value for all its legs)
   and the `alternative_key` columns: `route_short_name`; for `routes_stops` also `from` and `to`; for `trip`
-  also `start_leg`. Candidates sharing its key are dropped (the chosen itinerary is that alternative), and a
-  `coverage` column is added.
+  also `start_leg`. Candidates sharing its key are dropped (the chosen itinerary is that alternative), and
+  `coverage` and `coverage_round` columns are added.
 - Optional: `route_gtfs_id`, `from_gtfs_id` and `to_gtfs_id`, added to the pools the `exclude_routes` and
   `exclude_stops` rounds draw from.
 
 Other output columns are kept if present and left empty otherwise (e.g. a car trip's routes). Without
-`chosen_legs`, `alt_id`s start at 1 and there is no `coverage` column.
+`chosen_legs`, `alt_id`s start at 1 and there are no `coverage`/`coverage_round` columns.
 
 ### Output
 
@@ -93,9 +93,10 @@ One row per leg; alternatives in order of their score (minutes between their sta
 | `alt_id` | 0 = chosen, then 1, 2, … in score order |
 | `is_chosen` | 1 for the chosen itinerary |
 | `coverage` | Only with a transit chosen itinerary: 1 if the search found its `alternative_key` or another alternative of its `line_group`, else 0 |
+| `coverage_round` | Only with `coverage`: the `search_round` of the best-scoring candidate with the chosen's key, else of the first alternative of its `line_group`; empty if uncovered |
 | `line_group` | Lowest `alt_id` with the same transit legs on the `alternative_key` columns plus `from`/`to`, where bus routes are compared by stops only, metro sibling lines (M1/M2, M3/M4) count as one, and all S-train lines but F count as one |
 | `route_group` | Lowest `alt_id` with the same sequence of transit modes and route names |
-| `search_round`, `search_variation` | The search round that found it (0 = the plain query) and what it varied (excluded ids, costs, modes) |
+| `search_round`, `search_variation` | The search round that found the kept itinerary (0 = the plain query; other rounds may have found the alternative at a worse departure) and what it varied (excluded ids, costs, modes) |
 | `leg_id`, `mode`, `route_short_name`, `route_gtfs_id`, `trip_short_name`, `trip_gtfs_id`, `bikes_allowed`, `from`, `to`, `from_gtfs_id`, `to_gtfs_id`, `generalized_cost`, `system_notice_tag` | From OTP's legs; `from`/`to` are stop names |
 | `start_trip`, `end_trip` | The itinerary's start and end (ISO 8601 with UTC offset) |
 | `start_leg`, `end_leg` | The leg's start and end (ms since epoch) |
@@ -125,7 +126,6 @@ except `request.print_query`.
 | Key | Description |
 |-----|-------------|
 | `request.otp_url` | GraphQL endpoint of the running OTP instance |
-| `request.max_itinerary_candidates` | Maximum number of OTP itineraries to fetch per query |
 | `request.request_timeout` | HTTP timeout in seconds for OTP requests |
 | `request.print_query` | Optional, default `false`: print every query and its variables, ready to paste into GraphiQL |
 | `choice_set.search_window` | ISO 8601 duration: time window searched around `depart_dt` |
@@ -142,9 +142,9 @@ except `request.print_query`.
 
 `pt_network_simulation.otp.client` queries OTP's `planConnection` GraphQL API and can be used on its own:
 
-- `load_all_candidates(origin, destination, depart_dt, ...)`: pages forward and backward from `depart_dt` until
-  `max_itinerary_candidates` itineraries per direction or ± `search_window`, then drops duplicates and
-  itineraries starting outside the window (OTP widens sparse pages). Returns one row per leg
+- `load_all_candidates(origin, destination, depart_dt, ...)`: all itineraries starting within ± `search_window`
+  of `depart_dt`, from one OTP search over that window (uncapped: OTP crops a capped response without saying
+  so). Itineraries starting outside it, which `LIST_ALL` also returns, are dropped. Returns one row per leg
   (`otp.parser.json_to_df`). Besides the access/egress modes it takes:
   - `modes_json`: transit modes, as `[{"mode": "BUS"}, ...]` (default `DEFAULT_TRANSIT_MODES`)
   - `route_short_name` (include) and `via_stopids`

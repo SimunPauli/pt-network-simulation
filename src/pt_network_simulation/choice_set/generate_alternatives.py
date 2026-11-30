@@ -229,13 +229,16 @@ def build_choice_set(trip_id, candidates, key_columns, depart_dt, chosen_legs=No
 	"""
 	One itinerary per alternative: per key, the candidate with the least gap to depart_dt plus waiting
 	(ties to less waiting), ordered by that score. chosen_legs, if given, is alt_id 0 (else alt_ids start
-	at 1); if it has a transit leg, it replaces the candidates sharing its key, and a coverage column is
-	added. Columns chosen_legs lacks (e.g. a car trip's routes/stops) are left empty.
+	at 1); if it has a transit leg, it replaces the candidates sharing its key, and coverage and
+	coverage_round columns are added. coverage_round: the search_round of the best-scoring candidate with
+	the chosen key, else of the first alternative of its line_group; empty if uncovered. Columns
+	chosen_legs lacks (e.g. a car trip's routes/stops) are left empty.
 	"""
 	chosen_transit = chosen_legs is not None and not chosen_legs["mode"].isin(STREET_MODES).all()
 	alternatives = [] if chosen_legs is None else [chosen_legs]
 	chosen_keys = set(_itinerary_keys(chosen_legs, key_columns).values()) if chosen_transit else set()
 	coverage = 0
+	coverage_round = pd.NA
 
 	if not candidates.empty:
 		#Remove duplicates
@@ -247,11 +250,15 @@ def build_choice_set(trip_id, candidates, key_columns, depart_dt, chosen_legs=No
 		itineraries["gap"] = (starts - pd.to_datetime(depart_dt, utc=True)).abs().dt.total_seconds() / 60
 		itineraries["wait"] = waits
 		itineraries["score"] = itineraries["gap"] + itineraries["wait"]
+		itineraries["search_round"] = candidates.groupby("iteration_id")["search_round"].first()
+		# Ties (same arrival, earlier start) go to the run waiting least
+		itineraries = itineraries.sort_values(["score", "wait"])
 		in_chosen = itineraries["key"].map((lambda key: key in chosen_keys))
 		coverage = int(in_chosen.any())
+		if coverage:
+			coverage_round = itineraries.loc[in_chosen, "search_round"].iloc[0]
 		itineraries = itineraries[~in_chosen]
-		# Ties (same arrival, earlier start) go to the run waiting least
-		keep = itineraries.sort_values(["score", "wait"]).drop_duplicates("key").index
+		keep = itineraries.drop_duplicates("key").index
 		alternatives += [candidates[candidates["iteration_id"] == iteration_id] for iteration_id in keep]
 
 	if not alternatives:
@@ -266,8 +273,12 @@ def build_choice_set(trip_id, candidates, key_columns, depart_dt, chosen_legs=No
 	trip_choice_set["route_group"] = _groups(trip_choice_set, ALTERNATIVE_KEYS["routes"])
 	if chosen_transit:
 		# 1 if the generated candidates included the chosen key or another alternative of its line_group, 0 otherwise
-		coverage = int(coverage or (trip_choice_set["line_group"].eq(0) & trip_choice_set["alt_id"].ne(0)).any())
-		trip_choice_set.insert(trip_choice_set.columns.get_loc("is_chosen") + 1, "coverage", coverage)
+		siblings = trip_choice_set.loc[trip_choice_set["line_group"].eq(0) & trip_choice_set["alt_id"].ne(0), "search_round"]
+		if not coverage and not siblings.empty:
+			coverage, coverage_round = 1, siblings.iloc[0]  # lowest alt_id: best score
+		position = trip_choice_set.columns.get_loc("is_chosen") + 1
+		trip_choice_set.insert(position, "coverage", coverage)
+		trip_choice_set.insert(position + 1, "coverage_round", pd.Series(coverage_round, index=trip_choice_set.index, dtype="Int64"))
 
 	return trip_choice_set
 
@@ -285,7 +296,6 @@ def trip_candidates(trip_id, origin, destination, depart_dt, access_mode, egress
 	request, settings = config["request"], config["choice_set"]
 	otp_settings = dict(
 		search_window=settings["search_window"],
-		max_itinerary_candidates=request["max_itinerary_candidates"],
 		otp_url=request["otp_url"],
 		request_timeout=request["request_timeout"],
 		print_query=request.get("print_query", False),

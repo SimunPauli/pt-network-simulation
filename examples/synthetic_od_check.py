@@ -29,7 +29,6 @@ CONFIG = Path(sys.argv[1]).expanduser()
 OUT = Path(sys.argv[2]).expanduser()
 DEPART = pd.Timestamp("2025-09-16 07:30", tz="Europe/Copenhagen")  # a normal Tuesday
 RADIUS_M = 700
-ORACLE_MAX_CANDIDATES = 15
 PLAUSIBLE_RATIO = 2.0
 PLAUSIBLE_WALK_KM = 1.5
 REPLACEMENT_BUSES = {"BLÅ", "GRØN", "GUL", "ORANGE", "PINK", "RØD", "LILLA", "BRUN"}
@@ -84,8 +83,7 @@ def oracle_query(orig, dest, route_set, config):
 		depart_dt=DEPART, access_mode="WALK", egress_mode="WALK",
 		modes_json=[{"mode": mode} for mode in sorted({mode for mode, _ in route_set})],
 		route_short_name=sorted({name for _, name in route_set}),
-		search_window=config["choice_set"]["search_window"], max_itinerary_candidates=ORACLE_MAX_CANDIDATES,
-		otp_url=request["otp_url"], request_timeout=request["request_timeout"])
+		search_window=config["choice_set"]["search_window"], otp_url=request["otp_url"], request_timeout=request["request_timeout"])
 
 
 def itinerary_table(legs, source):

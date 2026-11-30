@@ -6,7 +6,7 @@ import textwrap
 import pandas as pd
 import numpy as np
 from typing import Optional, Any
-from .parser import json_to_df, deduplicate_itineraries
+from .parser import json_to_df
 
 # Transit modes queried when the caller gives no modes_json
 DEFAULT_TRANSIT_MODES = ("SUBWAY", "BUS", "TRAM", "RAIL", "S_TRAIN")
@@ -315,6 +315,10 @@ def build_graphql_query(
 
 	return query
 
+# OTP crops a response to `first` itineraries but still reports the whole window as searched,
+# so load_all_candidates asks for more than any search window holds
+MAX_ITINERARIES = 1000
+
 def load_all_candidates(origin: dict,
                         destination: dict,
                         depart_dt: pd.Timestamp,
@@ -332,27 +336,25 @@ def load_all_candidates(origin: dict,
                         wait_reluctance: float | None = None,
                         transfer_cost: int | None = None,
                         search_window: str = "PT30M",
-						max_itinerary_candidates = 50,
                         otp_url: str = "http://localhost:8080/otp/gtfs/v1",
                         request_timeout: int = 60,
                         print_query: bool = False,
                         debug_profile: str = "LIST_ALL"):
 	"""
-	Fetch all OTP itinerary candidates within the search_window using bidirectional pagination.
-
-	Performs initial query, then iteratively fetches forward and backward itineraries until
-	reaching max_itinerary_candidates or search window boundaries (± search_window around
-	depart_dt). Deduplicates results before returning.
+	Fetch all OTP itineraries starting within ± search_window of depart_dt, in one request.
 
 	Returns:
 		DataFrame with columns: iteration_id, leg_id, start_trip, end_trip, mode,
 		route_short_name, distance_km, duration_min, and other leg attributes.
 	"""
-	# Same query for every page; only the pagination cursor/count differs
-	request_kwargs = dict(
+	search_delta = pd.Timedelta(search_window)
+	window_start = depart_dt - search_delta
+	window_end = depart_dt + search_delta
+
+	response_data = graphql_json_request(
 		origin=origin,
 		destination=destination,
-		depart_dt=depart_dt,
+		depart_dt=window_start,
 		access_mode=access_mode,
 		egress_mode=egress_mode,
 		modes_json=modes_json,
@@ -368,93 +370,22 @@ def load_all_candidates(origin: dict,
 		transfer_cost=transfer_cost,
 		direct_only=False,
 		transit_only=True,
-		search_window=search_window,
+		search_window=(2 * search_delta).isoformat(),
+		first=MAX_ITINERARIES,
 		url=otp_url,
 		print_query=print_query,
 		timeout=request_timeout,
 		debug_profile=debug_profile,
 	)
-
-	response_data = graphql_json_request(**request_kwargs, first=max_itinerary_candidates)
+	if len(response_data["data"]["planConnection"]["edges"]) >= MAX_ITINERARIES:
+		raise RuntimeError(f"OTP returned {MAX_ITINERARIES} itineraries, so it may have cropped the search window")
 
 	otp_candidates_df = json_to_df(response_data)
 
-	search_delta = pd.Timedelta(search_window)
-	window_start = depart_dt - search_delta
-	window_end = depart_dt + search_delta
-
-	# Backward pages continue from the first page, not the last forward one
-	first_response_data = response_data
-	# Searched so far: from depart_dt, each page's searchWindowUsed further. Paging stops once it
-	# covers the window (itinerary starts rarely fall exactly on its edge)
-	covered_end = depart_dt + pd.Timedelta(response_data["data"]["planConnection"]["pageInfo"]["searchWindowUsed"])
-
-	n_forward = len(response_data["data"]["planConnection"]["edges"])
-	hasNextPage = response_data["data"]["planConnection"]["pageInfo"]["hasNextPage"]
-	while n_forward < max_itinerary_candidates and hasNextPage and covered_end < window_end:
-		if otp_candidates_df.empty:
-			break
-
-		endCursor = response_data["data"]["planConnection"]["pageInfo"]["endCursor"]
-		if not endCursor:
-			break
-		# Send forward request to OTP
-		page_data = graphql_json_request(**request_kwargs, after=endCursor, first=max_itinerary_candidates - n_forward)
-
-		otp_candidates_forward_df = json_to_df(page_data)
-		if otp_candidates_forward_df.empty:
-			break
-
-		# Add iteration_id to the forward dataframe
-		offset = otp_candidates_df["iteration_id"].max() + 1
-		otp_candidates_forward_df["iteration_id"] = otp_candidates_forward_df["iteration_id"] + offset
-		otp_candidates_df = pd.concat([otp_candidates_df, otp_candidates_forward_df]).reset_index(drop=True)
-
-		response_data = page_data
-		hasNextPage = response_data["data"]["planConnection"]["pageInfo"]["hasNextPage"]
-		n_forward += len(response_data["data"]["planConnection"]["edges"])
-		covered_end += pd.Timedelta(response_data["data"]["planConnection"]["pageInfo"]["searchWindowUsed"])
-
-	response_data = first_response_data
-	covered_start = depart_dt
-	n_backward = 0
-	hasPreviousPage = response_data["data"]["planConnection"]["pageInfo"]["hasPreviousPage"]
-
-	while n_backward < max_itinerary_candidates and hasPreviousPage and covered_start > window_start:
-		if otp_candidates_df.empty:
-			break
-
-		startCursor = response_data["data"]["planConnection"]["pageInfo"]["startCursor"]
-		if not startCursor:
-			break
-
-		# Send backward request to OTP
-		page_data = graphql_json_request(**request_kwargs, before=startCursor, last=max_itinerary_candidates - n_backward)
-
-		otp_candidates_backward_df = json_to_df(page_data)
-		if otp_candidates_backward_df.empty:
-			break
-		# Add iteration_id to the backward dataframe
-		offset = otp_candidates_df["iteration_id"].min() - otp_candidates_backward_df["iteration_id"].max() - 1
-		otp_candidates_backward_df["iteration_id"] = otp_candidates_backward_df["iteration_id"] + offset
-		otp_candidates_df = pd.concat([otp_candidates_backward_df, otp_candidates_df]).reset_index(drop=True)
-
-		response_data = page_data
-		hasPreviousPage = response_data["data"]["planConnection"]["pageInfo"]["hasPreviousPage"]
-		n_backward += len(response_data["data"]["planConnection"]["edges"])
-		covered_start -= pd.Timedelta(response_data["data"]["planConnection"]["pageInfo"]["searchWindowUsed"])
-
-	otp_candidates_df = deduplicate_itineraries(otp_candidates_df)
-
-	# OTP widens a sparse page's window (pagingSearchWindowAdjustments, up to +4h per page),
-	# so pages can reach hours from depart_dt. Keep only itineraries starting inside it.
+	# LIST_ALL also returns itineraries starting outside the window (tagged outside-search-window)
 	if not otp_candidates_df.empty:
 		start = pd.to_datetime(otp_candidates_df["start_trip"], utc=True)  # compared tz-aware, so any depart_dt zone works
-		in_window = start.between(window_start, window_end)
-		if not in_window.all():
-			n_dropped = otp_candidates_df.loc[~in_window, "iteration_id"].nunique()
-			#print(f"Dropped {n_dropped} itinerary(ies) starting outside the search window [{window_start:%H:%M}, {window_end:%H:%M}]")
-			otp_candidates_df = otp_candidates_df[in_window].reset_index(drop=True)
+		otp_candidates_df = otp_candidates_df[start.between(window_start, window_end)].reset_index(drop=True)
 
 	return otp_candidates_df
 

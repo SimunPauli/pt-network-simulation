@@ -1,7 +1,6 @@
 {
   "request": {
     "otp_url": "http://localhost:8080/otp/gtfs/v1",
-    "max_itinerary_candidates": 30,
     "request_timeout": 60,
     "print_query": false
   },

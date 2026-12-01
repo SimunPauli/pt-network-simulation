@@ -342,19 +342,22 @@ def trip_candidates(trip_id, origin, destination, depart_dt, access_mode, egress
 
 	exclude_stops, exclude_routes = settings["exclude_stops"], settings["exclude_routes"]
 	random_costs = settings["random_costs"]
-	# Seeded per trip, so draws don't depend on thread order
-	stop_rng = random.Random(f"{exclude_stops['seed']}:{trip_id}")
-	route_rng = random.Random(f"{exclude_routes['seed']}:{trip_id}")
-	cost_rng = random.Random(f"{random_costs['seed']}:{trip_id}")
-	setting_rounds = {"exclude_stops": [], "exclude_routes": [], "exclude_targeted": []}
-	for step in exclude_stops["steps"]:
-		setting_rounds["exclude_stops"] += [("stops", step["stops_per_round"], stop_rng)] * step["rounds"]
-	for step in exclude_routes["steps"]:
-		setting_rounds["exclude_routes"] += [("routes", step["routes_per_round"], route_rng)] * step["rounds"]
+	# An empty setting ([] or {}) is disabled. Draws are seeded per trip, so they don't depend on thread order
+	setting_rounds = {setting: [] for setting in ROUND_ORDER}
+	if exclude_stops:
+		stop_rng = random.Random(f"{exclude_stops['seed']}:{trip_id}")
+		for step in exclude_stops["steps"]:
+			setting_rounds["exclude_stops"] += [("stops", step["stops_per_round"], stop_rng)] * step["rounds"]
+	if exclude_routes:
+		route_rng = random.Random(f"{exclude_routes['seed']}:{trip_id}")
+		for step in exclude_routes["steps"]:
+			setting_rounds["exclude_routes"] += [("routes", step["routes_per_round"], route_rng)] * step["rounds"]
 	setting_rounds["fixed_costs"] = [("fixed_costs", costs, None) for costs in settings["fixed_costs"]]
-	setting_rounds["random_costs"] = [("costs", random_costs, cost_rng)] * random_costs["rounds"]
+	if random_costs:
+		cost_rng = random.Random(f"{random_costs['seed']}:{trip_id}")
+		setting_rounds["random_costs"] = [("costs", random_costs, cost_rng)] * random_costs["rounds"]
 	setting_rounds["only_modes"] = [("modes", modes, None) for modes in settings["only_modes"]]
-	for chain, chain_rounds in settings["exclude_targeted"].items():
+	for chain, chain_rounds in (settings["exclude_targeted"] or {}).items():
 		setting_rounds["exclude_targeted"] += [("targeted", chain, None)] * chain_rounds
 	rounds = [round_ for setting in round_order(settings) for round_ in setting_rounds[setting]]
 	candidates_init = query()
@@ -402,14 +405,17 @@ def print_choice_set(trip_choice_set):
 N_ALTERNATIVES_PERCENTILES = [0, 5, 10, 25, 50, 75, 90, 95, 100]
 
 
-def choice_set_summary(choice_sets, groups=None):
+def choice_set_summary(choice_sets, groups=None, trip_ids=None):
 	"""
 	Row "all" plus, if groups (Series trip_id -> label) is given, one per label: trips, covered (coverage
 	column, NA without one) and its share, trips with no OTP transit itinerary, and the mean and
-	percentiles of n_alternatives (alternatives besides the chosen).
+	percentiles of n_alternatives (alternatives besides the chosen). trip_ids, if given, are all trips
+	queried: those without rows (no chosen and no alternative) count with 0 alternatives.
 	"""
 	trips = choice_sets.reindex(columns=["trip_id", "alt_id", "coverage"]).groupby("trip_id").agg(
 		n_alternatives=("alt_id", "max"), coverage=("coverage", "first"))
+	if trip_ids is not None:
+		trips = trips.reindex(trip_ids).fillna({"n_alternatives": 0}).astype({"n_alternatives": int})
 
 	def summary(group, trips):
 		n = trips["n_alternatives"]

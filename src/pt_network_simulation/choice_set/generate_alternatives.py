@@ -13,6 +13,9 @@ ALTERNATIVE_KEYS = {
 	"trip": ["mode", "route_short_name", "from", "to", "start_leg"],
 }
 
+# Itineraries walking at least the direct walk's distance minus this (km) are dropped
+DIRECT_WALK_MARGIN_KM = 0.01
+
 # choice_set.round_order's default. Targeted last keeps its itineraries out of the random exclusion pools
 ROUND_ORDER = ["exclude_stops", "exclude_routes", "fixed_costs", "random_costs", "only_modes", "exclude_targeted"]
 
@@ -135,6 +138,11 @@ def fixed_costs(costs):
 	if transit is not None:
 		arguments["transit_reluctances"] = transit if isinstance(transit, dict) else dict.fromkeys(otp.client.DEFAULT_TRANSIT_MODES, transit)
 	return arguments
+
+
+def _durations(legs):
+	"""Per leg row, its itinerary's duration (end_trip - start_trip)."""
+	return pd.to_datetime(legs["end_trip"], utc=True) - pd.to_datetime(legs["start_trip"], utc=True)
 
 
 def _fastest_routes(legs):
@@ -302,7 +310,8 @@ def trip_candidates(trip_id, origin, destination, depart_dt, access_mode, egress
 	modes) and each exclude_targeted chain's rounds ("all", "first" or "last" legs' routes peeled).
 	Settings from config["choice_set"], OTP's from config["request"].
 	Returns (candidates, direct_km): direct_km is the direct walk's distance (None if OTP found none);
-	itineraries walking at least as far are dropped.
+	itineraries walking at least as far are dropped. With max_duration, so are itineraries longer than
+	factor × the plain query's fastest + minutes.
 	"""
 	request, settings = config["request"], config["choice_set"]
 	otp_settings = dict(
@@ -318,12 +327,18 @@ def trip_candidates(trip_id, origin, destination, depart_dt, access_mode, egress
 	direct = otp.client.request_direct_leg(origin, destination, "WALK", depart_dt, otp_url=request["otp_url"],
 	                                       request_timeout=request["request_timeout"])
 	direct_km = None if direct.empty else direct.groupby("iteration_id")["distance_km"].sum().min()
+	max_duration = None  # set from the base query's fastest itinerary
 	def query(**arguments):
 		candidates = otp.client.load_all_candidates(**trip_query, **otp_settings, **arguments)
-		if direct_km is None or candidates.empty:
+		if candidates.empty:
 			return candidates
-		walk_km = candidates["distance_km"].where(candidates["mode"] == "WALK", 0).groupby(candidates["iteration_id"]).transform("sum")
-		return candidates[walk_km + 0.01 < direct_km].reset_index(drop=True)
+		keep = pd.Series(True, index=candidates.index)
+		if direct_km is not None:
+			walk_km = candidates["distance_km"].where(candidates["mode"] == "WALK", 0).groupby(candidates["iteration_id"]).transform("sum")
+			keep &= walk_km + DIRECT_WALK_MARGIN_KM < direct_km
+		if max_duration is not None:
+			keep &= _durations(candidates) <= max_duration
+		return candidates[keep].reset_index(drop=True)
 
 	exclude_stops, exclude_routes = settings["exclude_stops"], settings["exclude_routes"]
 	random_costs = settings["random_costs"]
@@ -342,7 +357,13 @@ def trip_candidates(trip_id, origin, destination, depart_dt, access_mode, egress
 	for chain, chain_rounds in settings["exclude_targeted"].items():
 		setting_rounds["exclude_targeted"] += [("targeted", chain, None)] * chain_rounds
 	rounds = [round_ for setting in round_order(settings) for round_ in setting_rounds[setting]]
-	return search_rounds(query, query(), chosen_legs, rounds), direct_km
+	candidates_init = query()
+	limit = settings.get("max_duration")
+	if limit is not None and not candidates_init.empty:
+		durations = _durations(candidates_init)
+		max_duration = limit["factor"] * durations.min() + pd.Timedelta(minutes=limit["minutes"])
+		candidates_init = candidates_init[durations <= max_duration].reset_index(drop=True)
+	return search_rounds(query, candidates_init, chosen_legs, rounds), direct_km
 
 
 def trip_choice_set(trip_id, origin, destination, depart_dt, access_mode, egress_mode, config, chosen_legs=None):

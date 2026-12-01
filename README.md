@@ -84,7 +84,8 @@ Other output columns are kept if present and left empty otherwise (e.g. a car tr
 ### Output
 
 One row per leg; alternatives in order of their score (minutes between their start and the chosen start, or
-`depart_dt` without one, plus their waiting). Itineraries walking at least as far as the direct walk are dropped.
+`depart_dt` without one, plus their waiting). Itineraries walking at least as far as the direct walk, minus `DIRECT_WALK_MARGIN_KM` (10 m), are dropped,
+and with `choice_set.max_duration` those taking too long.
 
 | Column | Description |
 |---|---|
@@ -131,6 +132,7 @@ except `request.print_query`.
 | `choice_set.search_window` | ISO 8601 duration: time window searched around `depart_dt` |
 | `choice_set.debug_profile` | OTP's itinerary filter debug profile for every query: `LIST_ALL` (also the itineraries OTP's filters remove, tagged in `system_notice_tag`), `OFF` (only those OTP keeps), `LIMIT_TO_SEARCH_WINDOW` (as `LIST_ALL`, within the search window OTP used) or `LIMIT_TO_NUMBER_OF_ITINERARIES` (OTP's first ones, removed included; not meant for paging) |
 | `choice_set.alternative_key` | What makes two itineraries the same alternative, compared over transit legs in order: `routes` (mode + route name), `routes_stops` (also boarding/alighting stop names), `trip` (also departure: every departure is its own alternative). Lines sharing track are separate alternatives, grouped in `line_group` (see "Output"). Of each `alternative_key` group the itinerary with the least gap to the chosen start (or `depart_dt`) plus waiting is kept; the chosen itinerary's group is the chosen itinerary itself |
+| `choice_set.max_duration` | Optional, default `null` (no limit): `{"factor": 2, "minutes": 30}` drops itineraries of every round taking longer than `factor` × the plain query's fastest itinerary + `minutes` (start to end of trip). Bus-only or exclusion rounds otherwise find absurdly long detours; the chosen itinerary is never dropped |
 | `choice_set.exclude_stops` | Extra alternatives from re-querying with stops excluded: `steps` run in order, each `rounds` queries excluding `stops_per_round` stop ids (no boarding/alighting, passing through allowed) drawn at random from the boarding/alighting stops of the chosen itinerary and all candidates so far, drawn anew each round but never a set of stops an earlier round excluded (across steps); a round with no such set left is skipped. Draws are seeded per trip by `seed` and `trip_id`, so runs are reproducible. `steps: []` disables it |
 | `choice_set.exclude_routes` | As `exclude_stops`, with routes: `steps` of `rounds` queries, each excluding `routes_per_round` route ids (their trips are not used at all) drawn from the routes of the chosen itinerary and all candidates so far. `steps: []` disables it |
 | `choice_set.fixed_costs` | Extra alternatives from re-querying with chosen generalized-cost parameters: one query (no exclusions) per entry, each setting any of `walk_reluctance`, `wait_reluctance`, `transit_reluctance` (one value for every transit mode, or `{mode: value}`; modes left out get 1) and `transfer_cost` (seconds). Left-out keys keep the plain query's values (`walk_reluctance` 2, the rest OTP's defaults). `[]` disables it |

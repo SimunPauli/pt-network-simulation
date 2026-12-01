@@ -36,6 +36,7 @@
       "all": 5,
       "first": 5,
       "last": 5
-    }
+    },
+    "round_order": ["exclude_stops", "exclude_routes", "fixed_costs", "random_costs", "only_modes", "exclude_targeted"]
   }
 }

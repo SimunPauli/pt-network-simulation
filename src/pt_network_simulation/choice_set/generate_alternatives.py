@@ -13,6 +13,17 @@ ALTERNATIVE_KEYS = {
 	"trip": ["mode", "route_short_name", "from", "to", "start_leg"],
 }
 
+# choice_set.round_order's default. Targeted last keeps its itineraries out of the random exclusion pools
+ROUND_ORDER = ["exclude_stops", "exclude_routes", "fixed_costs", "random_costs", "only_modes", "exclude_targeted"]
+
+
+def round_order(settings):
+	"""settings' round_order (default ROUND_ORDER), which must list each setting of ROUND_ORDER once."""
+	order = settings.get("round_order", ROUND_ORDER)
+	if sorted(order) != sorted(ROUND_ORDER):
+		raise ValueError(f"choice_set.round_order must list each of {ROUND_ORDER} once, got {order}")
+	return order
+
 CHOICE_SET_COLUMNS = [
 	"trip_id",
 	"alt_id",
@@ -285,11 +296,11 @@ def build_choice_set(trip_id, candidates, key_columns, depart_dt, chosen_legs=No
 
 def trip_candidates(trip_id, origin, destination, depart_dt, access_mode, egress_mode, config, chosen_legs=None):
 	"""
-	The trip's OTP itineraries plus those of the exclude_stops rounds, then the exclude_routes
-	steps' rounds, then one round per fixed_costs entry, then the random_costs rounds (search_rounds,
-	each random kind seeded per trip by its "seed" and trip_id), then one round per only_modes
-	entry (only those transit modes), then each exclude_targeted chain's rounds ("all", "first" or "last"
-	legs' routes peeled). Settings from config["choice_set"], OTP's from config["request"].
+	The trip's OTP itineraries plus those of search_rounds, in round_order: the exclude_stops and
+	exclude_routes steps' rounds, one round per fixed_costs entry, the random_costs rounds (each random
+	kind seeded per trip by its "seed" and trip_id), one round per only_modes entry (only those transit
+	modes) and each exclude_targeted chain's rounds ("all", "first" or "last" legs' routes peeled).
+	Settings from config["choice_set"], OTP's from config["request"].
 	Returns (candidates, direct_km): direct_km is the direct walk's distance (None if OTP found none);
 	itineraries walking at least as far are dropped.
 	"""
@@ -320,17 +331,17 @@ def trip_candidates(trip_id, origin, destination, depart_dt, access_mode, egress
 	stop_rng = random.Random(f"{exclude_stops['seed']}:{trip_id}")
 	route_rng = random.Random(f"{exclude_routes['seed']}:{trip_id}")
 	cost_rng = random.Random(f"{random_costs['seed']}:{trip_id}")
-	rounds = []
+	setting_rounds = {"exclude_stops": [], "exclude_routes": [], "exclude_targeted": []}
 	for step in exclude_stops["steps"]:
-		rounds += [("stops", step["stops_per_round"], stop_rng)] * step["rounds"]
+		setting_rounds["exclude_stops"] += [("stops", step["stops_per_round"], stop_rng)] * step["rounds"]
 	for step in exclude_routes["steps"]:
-		rounds += [("routes", step["routes_per_round"], route_rng)] * step["rounds"]
-	rounds += [("fixed_costs", costs, None) for costs in settings["fixed_costs"]]
-	rounds += [("costs", random_costs, cost_rng)] * random_costs["rounds"]
-	rounds += [("modes", modes, None) for modes in settings["only_modes"]]
-	# Last, so their itineraries stay out of the random exclusion pools
+		setting_rounds["exclude_routes"] += [("routes", step["routes_per_round"], route_rng)] * step["rounds"]
+	setting_rounds["fixed_costs"] = [("fixed_costs", costs, None) for costs in settings["fixed_costs"]]
+	setting_rounds["random_costs"] = [("costs", random_costs, cost_rng)] * random_costs["rounds"]
+	setting_rounds["only_modes"] = [("modes", modes, None) for modes in settings["only_modes"]]
 	for chain, chain_rounds in settings["exclude_targeted"].items():
-		rounds += [("targeted", chain, None)] * chain_rounds
+		setting_rounds["exclude_targeted"] += [("targeted", chain, None)] * chain_rounds
+	rounds = [round_ for setting in round_order(settings) for round_ in setting_rounds[setting]]
 	return search_rounds(query, query(), chosen_legs, rounds), direct_km
 
 

@@ -1,8 +1,10 @@
 import io
 import sys
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stdout
+from datetime import timedelta
 import pandas as pd
 from pt_network_simulation import otp
 from .generate_alternatives import trip_choice_set, print_choice_set, choice_set_summary, CHOICE_SET_COLUMNS
@@ -33,8 +35,10 @@ def generate_choice_sets(trips, config, max_workers=1, groups=None):
 	"""
 	Choice sets for trips (dicts of trip_choice_set's arguments except config), concatenated in trip order.
 	Runs max_workers trips at a time, printing each trip's output in trip order, then choice_set_summary per
-	groups over all trips that didn't raise. A trip that raises is skipped.
+	groups over all trips that didn't raise, with the run time (H:MM:SS). A trip that raises is skipped.
+	Returns (choice sets, that summary).
 	"""
+	start = time.perf_counter()
 	stdout = ThreadStdout(sys.stdout)
 
 	def choice_set_one(trip):
@@ -80,6 +84,8 @@ def generate_choice_sets(trips, config, max_workers=1, groups=None):
 				choice_sets.append(choice_set)
 				trip_ids.append(trip["trip_id"])
 	choice_sets = pd.concat(choice_sets, ignore_index=True) if choice_sets else pd.DataFrame(columns=CHOICE_SET_COLUMNS)
+	summary = choice_set_summary(choice_sets, groups, trip_ids)
+	summary["run_time"] = str(timedelta(seconds=round(time.perf_counter() - start)))
 	print(f"\nChoice-set summary (alternative_key={config['choice_set']['alternative_key']}):")
-	print(choice_set_summary(choice_sets, groups, trip_ids).to_string(index=False))
-	return choice_sets
+	print(summary.to_string(index=False))
+	return choice_sets, summary

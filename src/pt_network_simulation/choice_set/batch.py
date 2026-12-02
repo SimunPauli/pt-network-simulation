@@ -42,6 +42,7 @@ def generate_choice_sets(trips, config, max_workers=1, groups=None):
 		stdout.local.buffer = io.StringIO()
 		otp.client.trace.id = f"trip_id={trip['trip_id']}"
 		try:
+			#Print trip details
 			print(f"\n\n-------------------------------------------------------------------------------------------------------------------")
 			print(f"\ntrip_id: {trip['trip_id']}")
 			print(f"Origin (lat lon):      {_location(trip['origin'])}")
@@ -49,8 +50,14 @@ def generate_choice_sets(trips, config, max_workers=1, groups=None):
 			chosen_legs = trip.get("chosen_legs")
 			arrival = "" if chosen_legs is None else f". Chosen arrival: {chosen_legs['end_trip'].iloc[-1]}"
 			print(f"Depart: {trip['depart_dt']:%Y-%m-%dT%H:%M:%S%z}{arrival}.")
+
+			#Run choice-set generation
 			choice_set = trip_choice_set(**trip, config=config)
+
+			#Print choice-set
 			print_choice_set(choice_set)
+
+			#Last print number of alternatives
 			n_alternatives = 0 if choice_set.empty else choice_set["alt_id"].max()
 			besides = "" if chosen_legs is None else " besides the chosen"
 			print(f"trip_id {trip['trip_id']}: {n_alternatives} alternative(s){besides}")

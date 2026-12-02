@@ -1,3 +1,4 @@
+from collections import defaultdict
 from itertools import combinations
 import math
 import random
@@ -20,12 +21,30 @@ DIRECT_WALK_MARGIN_KM = 0.01
 ROUND_ORDER = ["exclude_stops", "exclude_routes", "fixed_costs", "random_costs", "only_modes", "exclude_targeted"]
 
 
+# Settings whose steps may set a "pass": round_order lists them once per pass
+PASS_SETTINGS = ["exclude_stops", "exclude_routes"]
+
+
 def round_order(settings):
-	"""settings' round_order (default ROUND_ORDER), which must list each setting of ROUND_ORDER once."""
+	"""
+	settings' round_order (default ROUND_ORDER) as (setting, pass) pairs, pass = the setting's n-th
+	listing. Each setting of ROUND_ORDER is listed once, those of PASS_SETTINGS once per pass up to
+	their steps' highest "pass" (default 1).
+	"""
 	order = settings.get("round_order", ROUND_ORDER)
-	if sorted(order) != sorted(ROUND_ORDER):
-		raise ValueError(f"choice_set.round_order must list each of {ROUND_ORDER} once, got {order}")
-	return order
+	listed = dict.fromkeys(ROUND_ORDER, 0)
+	pairs = []
+	for setting in order:
+		if setting not in listed:
+			raise ValueError(f"choice_set.round_order: unknown setting {setting!r}, expected those of {ROUND_ORDER}")
+		listed[setting] += 1
+		pairs.append((setting, listed[setting]))
+	for setting, n in listed.items():
+		steps = (settings[setting] or {"steps": []})["steps"] if setting in PASS_SETTINGS else []
+		passes = max((step.get("pass", 1) for step in steps), default=1)
+		if n != passes:
+			raise ValueError(f"choice_set.round_order must list {setting} {passes} time(s), got {n}")
+	return pairs
 
 CHOICE_SET_COLUMNS = [
 	"trip_id",
@@ -343,23 +362,23 @@ def trip_candidates(trip_id, origin, destination, depart_dt, access_mode, egress
 	exclude_stops, exclude_routes = settings["exclude_stops"], settings["exclude_routes"]
 	random_costs = settings["random_costs"]
 	# An empty setting ([] or {}) is disabled. Draws are seeded per trip, so they don't depend on thread order
-	setting_rounds = {setting: [] for setting in ROUND_ORDER}
+	setting_rounds = defaultdict(list)  # (setting, pass) -> rounds
 	if exclude_stops:
 		stop_rng = random.Random(f"{exclude_stops['seed']}:{trip_id}")
 		for step in exclude_stops["steps"]:
-			setting_rounds["exclude_stops"] += [("stops", step["stops_per_round"], stop_rng)] * step["rounds"]
+			setting_rounds["exclude_stops", step.get("pass", 1)] += [("stops", step["stops_per_round"], stop_rng)] * step["rounds"]
 	if exclude_routes:
 		route_rng = random.Random(f"{exclude_routes['seed']}:{trip_id}")
 		for step in exclude_routes["steps"]:
-			setting_rounds["exclude_routes"] += [("routes", step["routes_per_round"], route_rng)] * step["rounds"]
-	setting_rounds["fixed_costs"] = [("fixed_costs", costs, None) for costs in settings["fixed_costs"]]
+			setting_rounds["exclude_routes", step.get("pass", 1)] += [("routes", step["routes_per_round"], route_rng)] * step["rounds"]
+	setting_rounds["fixed_costs", 1] = [("fixed_costs", costs, None) for costs in settings["fixed_costs"]]
 	if random_costs:
 		cost_rng = random.Random(f"{random_costs['seed']}:{trip_id}")
-		setting_rounds["random_costs"] = [("costs", random_costs, cost_rng)] * random_costs["rounds"]
-	setting_rounds["only_modes"] = [("modes", modes, None) for modes in settings["only_modes"]]
+		setting_rounds["random_costs", 1] = [("costs", random_costs, cost_rng)] * random_costs["rounds"]
+	setting_rounds["only_modes", 1] = [("modes", modes, None) for modes in settings["only_modes"]]
 	for chain, chain_rounds in (settings["exclude_targeted"] or {}).items():
-		setting_rounds["exclude_targeted"] += [("targeted", chain, None)] * chain_rounds
-	rounds = [round_ for setting in round_order(settings) for round_ in setting_rounds[setting]]
+		setting_rounds["exclude_targeted", 1] += [("targeted", chain, None)] * chain_rounds
+	rounds = [round_ for setting_pass in round_order(settings) for round_ in setting_rounds[setting_pass]]
 	candidates_init = query()
 	limit = settings.get("max_duration")
 	if limit is not None and not candidates_init.empty:

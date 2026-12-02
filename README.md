@@ -49,8 +49,8 @@ trip = dict(
 )
 choice_set = trip_choice_set(**trip, config=config)
 
-# Several trips, 8 at a time; prints their choice_set_summary
-choice_sets = generate_choice_sets([trip, ...], config, max_workers=8)
+# Several trips, 8 at a time; prints and returns their choice_set_summary, with the run time
+choice_sets, summary = generate_choice_sets([trip, ...], config, max_workers=8)
 ```
 
 The package is a library with no command line: each survey writes its own adapter that turns its trips (and
@@ -111,11 +111,11 @@ OTP's stay-seated (interlined) legs are merged into one leg.
 ### `generate_choice_sets(trips, config, max_workers=1, groups=None)`
 
 `trips` is a list of dicts of `trip_choice_set`'s arguments except `config`. Runs `max_workers` trips at a time
-(threads; the work is OTP requests) and returns their choice sets concatenated in trip order. Each trip's
-output (its choice set and alternative count) is printed in trip order, not interleaved. A trip that raises is
-printed as skipped and left out. Each trip's OTP requests carry the correlation ID `trip_id=<trip_id>`.
-Finally prints `choice_set_summary` (per `groups`, if given) over all trips that didn't raise, including those
-without any alternative.
+(threads; the work is OTP requests). Each trip's output (its choice set and alternative count) is printed in
+trip order, not interleaved. A trip that raises is printed as skipped and left out. Each trip's OTP requests
+carry the correlation ID `trip_id=<trip_id>`. Finally prints `choice_set_summary` (per `groups`, if given) over
+all trips that didn't raise, including those without any alternative, plus a `run_time` column (H:MM:SS).
+Returns `(choice_sets, summary)`: the choice sets concatenated in trip order, and that summary.
 
 ### `choice_set_summary(choice_sets, groups=None, trip_ids=None)`
 
@@ -162,13 +162,13 @@ except `request.print_query`.
 | `choice_set.debug_profile` | OTP's itinerary filter debug profile for every query: `LIST_ALL` (also the itineraries OTP's filters remove, tagged in `system_notice_tag`), `OFF` (only those OTP keeps), `LIMIT_TO_SEARCH_WINDOW` (as `LIST_ALL`, within the search window OTP used) or `LIMIT_TO_NUMBER_OF_ITINERARIES` (OTP's first ones, removed included; not meant for paging) |
 | `choice_set.alternative_key` | What makes two itineraries the same alternative, compared over transit legs in order: `routes` (mode + route name), `routes_stops` (also boarding/alighting stop names), `trip` (also departure: every departure is its own alternative). Lines sharing track are separate alternatives, grouped in `line_group` (see "Output"). Of each `alternative_key` group the itinerary with the least gap to the chosen start (or `depart_dt`) plus waiting is kept; the chosen itinerary's group is the chosen itinerary itself |
 | `choice_set.max_duration` | Optional, default `null` (no limit): `{"factor": 2, "minutes": 30}` drops itineraries of every round taking longer than `factor` × the plain query's fastest itinerary + `minutes` (start to end of trip). Bus-only or exclusion rounds otherwise find absurdly long detours; the chosen itinerary is never dropped |
-| `choice_set.exclude_stops` | Extra alternatives from re-querying with stops excluded: `steps` run in order, each `rounds` queries excluding `stops_per_round` stop ids (no boarding/alighting, passing through allowed) drawn at random from the boarding/alighting stops of the chosen itinerary and all candidates so far, drawn anew each round but never a set of stops an earlier round excluded (across steps); a round with no such set left is skipped. Draws are seeded per trip by `seed` and `trip_id`, so runs are reproducible. `[]` (or `steps: []`) disables it |
+| `choice_set.exclude_stops` | Extra alternatives from re-querying with stops excluded: `steps` run in order, each `rounds` queries excluding `stops_per_round` stop ids (no boarding/alighting, passing through allowed) drawn at random from the boarding/alighting stops of the chosen itinerary and all candidates so far, drawn anew each round but never a set of stops an earlier round excluded (across steps); a round with no such set left is skipped. Draws are seeded per trip by `seed` and `trip_id`, so runs are reproducible. A step's optional `pass` (default 1) runs it at the setting's `pass`-th listing in `round_order`, e.g. `2` for a second pass after `exclude_targeted` that also draws from its itineraries. `[]` (or `steps: []`) disables it |
 | `choice_set.exclude_routes` | As `exclude_stops`, with routes: `steps` of `rounds` queries, each excluding `routes_per_round` route ids (their trips are not used at all) drawn from the routes of the chosen itinerary and all candidates so far. `[]` (or `steps: []`) disables it |
 | `choice_set.fixed_costs` | Extra alternatives from re-querying with chosen generalized-cost parameters: one query (no exclusions) per entry, each setting any of `walk_reluctance`, `wait_reluctance`, `transit_reluctance` (one value for every transit mode, or `{mode: value}`; modes left out get 1) and `transfer_cost` (seconds). Left-out keys keep the plain query's values (`walk_reluctance` 2, the rest OTP's defaults). `[]` disables it |
 | `choice_set.random_costs` | Extra alternatives from re-querying with random generalized-cost parameters: `rounds` queries (no exclusions), each with `walk_reluctance` drawn uniform over the integers in its `[min, max]` (integer bounds; few distinct values, so OTP's transfer cache is reused), `wait_reluctance` and one `transit_reluctance` per transit mode drawn log-uniform from their `[min, max]` (min > 0), and `transfer_cost` (seconds, on every boarding after the first) drawn uniform from its `[min, max]`. Draws are seeded per trip by `seed` and `trip_id`. `[]` (or `rounds: 0`) disables it |
 | `choice_set.only_modes` | Extra alternatives from re-querying with only some transit modes: one query (no exclusions, plain costs) per entry, a list of OTP transit modes (`BUS`, `SUBWAY`, `S_TRAIN`, `RAIL`, `TRAM`) it may use, e.g. `[["BUS"], ["SUBWAY", "S_TRAIN", "RAIL", "TRAM"]]`: bus only, then everything but bus. `[]` disables it |
 | `choice_set.exclude_targeted` | Extra alternatives from peeling off the fastest routes: per chain, that many queries, each adding route ids of the previous round's fastest itinerary (the first round's: of the plain query) to the routes the chain excludes, so slower routes that the faster ones dominate (e.g. a bus along a metro line) come out. `all` peels all its transit legs' routes; `first`/`last` only the first/last leg's, keeping the trunk line so other feeder/distributor buses to it come out. Deterministic; a chain stops early once a round finds nothing, and a round excluding the same routes as an earlier one reuses its itineraries without querying. `0` disables a chain, `[]` all of them |
-| `choice_set.round_order` | Optional, default `["exclude_stops", "exclude_routes", "fixed_costs", "random_costs", "only_modes", "exclude_targeted"]`: the order the settings' rounds run in after the plain query, each listed once. It sets their `search_round` numbers, and the `exclude_stops`/`exclude_routes` rounds draw from the candidates of the rounds before them, so their draws change with it. `exclude_targeted` rounds don't depend on other kinds' rounds; last by default so their itineraries stay out of those draws |
+| `choice_set.round_order` | Optional, default `["exclude_stops", "exclude_routes", "fixed_costs", "random_costs", "only_modes", "exclude_targeted"]`: the order the settings' rounds run in after the plain query, each listed once, `exclude_stops`/`exclude_routes` once per pass up to their steps' highest `pass`. It sets their `search_round` numbers, and the `exclude_stops`/`exclude_routes` rounds draw from the candidates of the rounds before them, so their draws change with it. `exclude_targeted` rounds don't depend on other kinds' rounds; last by default so their itineraries stay out of those draws |
 
 ## OTP client
 

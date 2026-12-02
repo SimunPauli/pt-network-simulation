@@ -19,6 +19,7 @@ import requests
 from matplotlib.collections import LineCollection
 from matplotlib.lines import Line2D
 from matplotlib.patches import Patch
+from matplotlib.path import Path
 from PIL import Image
 
 from .choice_set.generate_alternatives import _itinerary_keys
@@ -40,7 +41,9 @@ HALF_WORLD_M = np.pi * EARTH_RADIUS_M
 # Overlap map
 CELL_M = 20  # overlap grid cell, ground m
 CELLS_ACROSS = 1500  # at most this many cells across the map: coarser cells on large maps
+MIN_RUN_CELLS = 2  # a shorter change in overlap along a leg is ignored
 MIN_LW, MAX_LW = 0.8, 14  # line width of 1 and of all alternatives
+STRIPES_ACROSS = 250  # 45° stripes across the map where modes share a stretch
 CHOSEN_LINE = {"color": "magenta", "lw": 1.2, "zorder": 5}
 MAP_SIZE_IN = 12
 TIMELINE_ROW_IN = 0.3
@@ -159,8 +162,9 @@ def _densify(x, y, step):
 
 def overlap_runs(trip, extent):
 	"""
-	Each leg with geometry as (alt_id, mode, runs): its polyline cut where the overlap count changes, a run
-	being (points, count). count: alternatives with a point in both ends' grid cells.
+	Each leg with geometry as (alt_id, mode, runs): its polyline cut where the overlap changes for at least
+	MIN_RUN_CELLS cells, a run being (points, count, modes): the alternatives and the sorted modes with a point in
+	its grid cells.
 	"""
 	x0, x1, y0, y1 = extent
 	# Web Mercator stretches ground distance by 1 / cos(latitude)
@@ -174,19 +178,34 @@ def overlap_runs(trip, extent):
 		x, y = _densify(*mercator(points), cell / 4)
 		cells = list(zip((x // cell).astype(int), (y // cell).astype(int)))
 		legs.append((leg["alt_id"], leg["mode"], x, y, cells))
-	alts_in = defaultdict(set)
-	for alt_id, _, _, _, cells in legs:
+	alts_in, modes_in = defaultdict(set), defaultdict(set)
+	for alt_id, mode, _, _, cells in legs:
 		for c in cells:
 			alts_in[c].add(alt_id)
+			modes_in[c].add(mode)
 
+	min_run = MIN_RUN_CELLS * 4  # segments, cell / 4 long
 	result = []
 	for alt_id, mode, x, y, cells in legs:
-		counts = np.array([len(alts_in[c]) for c in cells])
-		counts = np.minimum(counts[:-1], counts[1:])  # per segment: no bump where lines only cross
-		cuts = np.flatnonzero(np.diff(counts)) + 1
-		runs = [(np.column_stack([x[start:end + 1], y[start:end + 1]]), counts[start])
-			for start, end in zip([0, *cuts], [*cuts, len(counts)])]
-		result.append((alt_id, mode, runs))
+		runs = []  # [start, end, (count, modes)], over segments, each from its start point's cell
+		for s, c in enumerate(cells[:-1]):
+			key = len(alts_in[c]), tuple(sorted(modes_in[c]))
+			if runs and runs[-1][2] == key:
+				runs[-1][1] = s + 1
+			else:
+				runs.append([s, s + 1, key])
+		# A short run taken into the previous (a short first one: into the next): no flicker where lines run close,
+		# no bump where they cross
+		merged = []
+		for start, end, key in runs:
+			if merged and (end - start < min_run or key == merged[-1][2]):
+				merged[-1][1] = end
+			elif merged and merged[-1][1] - merged[-1][0] < min_run:
+				merged[-1][1:] = end, key
+			else:
+				merged.append([start, end, key])
+		result.append((alt_id, mode, [(np.column_stack([x[start:end + 1], y[start:end + 1]]), count, modes)
+			for start, end, (count, modes) in merged]))
 	return result
 
 
@@ -194,16 +213,33 @@ def _width(count, n):
 	return MIN_LW + (MAX_LW - MIN_LW) * (count - 1) / max(n - 1, 1)
 
 
+def _stripes(extent, k, i):
+	"""Clip path, data coordinates: every k-th 45° band across extent, from the i-th."""
+	x0, x1, y0, y1 = extent
+	w = (x1 - x0) / STRIPES_ACROSS
+	return Path.make_compound_path(*[
+		Path([(a + y0, y0), (a + w + y0, y0), (a + w + y1, y1), (a + y1, y1), (a + y0, y0)], closed=True)
+		for a in np.arange(x0 - y1 + i * w, x1 - y0, k * w)])
+
+
 def plot_overlap_map(ax, trip, extent, n, background=True):
 	"""
-	All alternatives' legs, as thick as their overlap (n alternatives: the thickest), coloured by mode; the
-	chosen thin on top; transit stops named. background: map tiles underneath.
+	All alternatives' legs, as thick as their overlap (n alternatives: the thickest), coloured by mode, in 45°
+	stripes of each mode's colour where several share a stretch; the chosen thin on top; transit stops named.
+	background: map tiles underneath.
 	"""
-	runs = [(points, count, MODE_COLORS.get(mode, OTHER_MODE_COLOR))
-		for _, mode, leg_runs in overlap_runs(trip, extent) for points, count in leg_runs]
-	runs.sort(key=lambda run: -run[1])  # thick underneath
-	ax.add_collection(LineCollection([points for points, _, _ in runs], colors=[color for _, _, color in runs],
-		linewidths=[_width(count, n) for _, count, _ in runs], capstyle="round", joinstyle="round", alpha=0.85, zorder=2))
+	runs = [run for _, _, leg_runs in overlap_runs(trip, extent) for run in leg_runs]
+	for count in sorted({count for _, count, _ in runs}, reverse=True):  # thick underneath
+		layers = defaultdict(list)  # (modes sharing, stripe) -> (points, colour)
+		for points, _, modes in (run for run in runs if run[1] == count):
+			for i, mode in enumerate(modes):
+				layers[len(modes), i].append((points, MODE_COLORS.get(mode, OTHER_MODE_COLOR)))
+		for (k, i), lines in layers.items():
+			collection = LineCollection([points for points, _ in lines], colors=[color for _, color in lines],
+				linewidths=_width(count, n), capstyle="round", joinstyle="round", alpha=0.85, zorder=2)
+			if k > 1:
+				collection.set_clip_path(_stripes(extent, k, i), ax.transData)
+			ax.add_collection(collection)
 
 	stops = {}
 	for leg in trip.sort_values(["alt_id", "leg_id"]).to_dict("records"):

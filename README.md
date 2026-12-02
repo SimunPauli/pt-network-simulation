@@ -26,6 +26,9 @@ repository's Releases for the latest).
 
 While developing it alongside a survey adapter: `pip install -e ../pt-network-simulation`.
 
+For the plots (`pt_network_simulation.plot`), add the `plot` extra (matplotlib, Pillow):
+`pip install "pt-network-simulation[plot] @ git+..."`.
+
 ## Usage
 
 ```python
@@ -121,6 +124,29 @@ One row for all trips plus, given `groups` (a Series `trip_id` → label), one p
 transit itinerary), and the mean and 0–100th percentiles of alternatives besides the chosen per trip.
 A trip without a chosen itinerary for which OTP found nothing has no rows in `choice_sets`; pass all queried
 `trip_ids` to count it (with 0 alternatives, as `no_otp_itinerary`).
+
+### `plot.plot_trip(trips, trip_id, key_columns=None, background=True)`
+
+Draws a trip's choice set on one figure to spot counter-intuitive alternatives and see how much they overlap.
+The map shows every alternative, each line as thick as the number of alternatives passing there and coloured by
+mode, with the chosen itinerary (if any) drawn thin on top. Below the map is a timeline of the alternatives,
+labelled with duration (× the fastest), transfers and the search round that found it. `trips` maps a panel title
+to that trip's rows of the output: several panels (e.g. the trip under other settings) sit side by side at the
+same extent and time axis, and with `key_columns` (an `ALTERNATIVE_KEYS` entry) each timeline marks the
+alternatives the other panels lack. Returns the matplotlib figure.
+
+```python
+from pt_network_simulation import plot
+
+fig = plot.plot_trip({"choice set": choice_sets[choice_sets["trip_id"] == 1]}, 1)
+fig.savefig("trip_1.png")
+```
+
+The map background is OpenStreetMap tiles from `plot.TILE_URL`, fetched with `plot.USER_AGENT`. OSM's [tile
+policy](https://operations.osmfoundation.org/policies/tiles/) doesn't allow heavy use: for many plots set both
+to another tile server, or pass `background=False`. Clock times are in `plot.TIMEZONE` (Europe/Copenhagen).
+The map and timeline helpers (`leg_points`, `mercator`, `map_extent`, `add_osm_background`, `plot_timeline`,
+`MODE_COLORS`) can be used on their own.
 
 ## Configuration
 

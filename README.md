@@ -31,7 +31,7 @@ While developing it alongside a survey adapter: `pip install -e ../pt-network-si
 ```python
 import json
 import pandas as pd
-from pt_network_simulation import otp, trip_choice_set, generate_choice_sets, choice_set_summary
+from pt_network_simulation import otp, trip_choice_set, generate_choice_sets
 
 with open("config.json", encoding="utf-8") as file:
 	config = json.load(file)  # see config.example.json
@@ -46,9 +46,8 @@ trip = dict(
 )
 choice_set = trip_choice_set(**trip, config=config)
 
-# Several trips, 8 at a time
+# Several trips, 8 at a time; prints their choice_set_summary
 choice_sets = generate_choice_sets([trip, ...], config, max_workers=8)
-print(choice_set_summary(choice_sets))
 ```
 
 The package is a library with no command line: each survey writes its own adapter that turns its trips (and
@@ -106,12 +105,14 @@ and with `choice_set.max_duration` those taking too long.
 
 OTP's stay-seated (interlined) legs are merged into one leg.
 
-### `generate_choice_sets(trips, config, max_workers=1)`
+### `generate_choice_sets(trips, config, max_workers=1, groups=None)`
 
 `trips` is a list of dicts of `trip_choice_set`'s arguments except `config`. Runs `max_workers` trips at a time
 (threads; the work is OTP requests) and returns their choice sets concatenated in trip order. Each trip's
 output (its choice set and alternative count) is printed in trip order, not interleaved. A trip that raises is
 printed as skipped and left out. Each trip's OTP requests carry the correlation ID `trip_id=<trip_id>`.
+Finally prints `choice_set_summary` (per `groups`, if given) over all trips that didn't raise, including those
+without any alternative.
 
 ### `choice_set_summary(choice_sets, groups=None, trip_ids=None)`
 

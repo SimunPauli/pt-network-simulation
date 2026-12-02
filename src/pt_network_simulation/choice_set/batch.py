@@ -5,7 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stdout
 import pandas as pd
 from pt_network_simulation import otp
-from .generate_alternatives import trip_choice_set, print_choice_set, CHOICE_SET_COLUMNS
+from .generate_alternatives import trip_choice_set, print_choice_set, choice_set_summary, CHOICE_SET_COLUMNS
 
 
 class ThreadStdout(io.TextIOBase):
@@ -29,10 +29,11 @@ def _location(location):
 	return f"stop {location['stopLocation']['stopLocationId']}"
 
 
-def generate_choice_sets(trips, config, max_workers=1):
+def generate_choice_sets(trips, config, max_workers=1, groups=None):
 	"""
 	Choice sets for trips (dicts of trip_choice_set's arguments except config), concatenated in trip order.
-	Runs max_workers trips at a time, printing each trip's output in trip order. A trip that raises is skipped.
+	Runs max_workers trips at a time, printing each trip's output in trip order, then choice_set_summary per
+	groups over all trips that didn't raise. A trip that raises is skipped.
 	"""
 	stdout = ThreadStdout(sys.stdout)
 
@@ -50,7 +51,9 @@ def generate_choice_sets(trips, config, max_workers=1):
 			print(f"Depart: {trip['depart_dt']:%Y-%m-%dT%H:%M:%S%z}{arrival}.")
 			choice_set = trip_choice_set(**trip, config=config)
 			print_choice_set(choice_set)
-			print(f"trip_id {trip['trip_id']}: {choice_set['alt_id'].max()} alternative(s) besides the chosen")
+			n_alternatives = 0 if choice_set.empty else choice_set["alt_id"].max()
+			besides = "" if chosen_legs is None else " besides the chosen"
+			print(f"trip_id {trip['trip_id']}: {n_alternatives} alternative(s){besides}")
 		except Exception as exc:
 			print(f"Skipping trip_id {trip['trip_id']} due to unexpected error: {exc}")
 			choice_set = None
@@ -62,9 +65,14 @@ def generate_choice_sets(trips, config, max_workers=1):
 
 	# Trips are independent and I/O-bound on OTP, hence threads. map() yields in trip order.
 	choice_sets = []
+	trip_ids = []  # trips that didn't raise, incl. those without any alternative
 	with redirect_stdout(stdout), ThreadPoolExecutor(max_workers=max_workers) as executor:
-		for output, choice_set in executor.map(choice_set_one, trips):
+		for trip, (output, choice_set) in zip(trips, executor.map(choice_set_one, trips)):
 			print(output, end="")
 			if choice_set is not None:
 				choice_sets.append(choice_set)
-	return pd.concat(choice_sets, ignore_index=True) if choice_sets else pd.DataFrame(columns=CHOICE_SET_COLUMNS)
+				trip_ids.append(trip["trip_id"])
+	choice_sets = pd.concat(choice_sets, ignore_index=True) if choice_sets else pd.DataFrame(columns=CHOICE_SET_COLUMNS)
+	print(f"\nChoice-set summary (alternative_key={config['choice_set']['alternative_key']}):")
+	print(choice_set_summary(choice_sets, groups, trip_ids).to_string(index=False))
+	return choice_sets

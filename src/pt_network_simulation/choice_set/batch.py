@@ -1,10 +1,12 @@
 import io
+import multiprocessing
 import sys
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ProcessPoolExecutor
 from contextlib import redirect_stdout
 from datetime import timedelta
+from itertools import repeat
 import pandas as pd
 from pt_network_simulation import otp
 from .generate_alternatives import trip_choice_set, print_choice_set, choice_set_summary, CHOICE_SET_COLUMNS
@@ -31,20 +33,11 @@ def _location(location):
 	return f"stop {location['stopLocation']['stopLocationId']}"
 
 
-def generate_choice_sets(trips, config, max_workers=1, groups=None):
-	"""
-	Choice sets for trips (dicts of trip_choice_set's arguments except config), concatenated in trip order.
-	Runs max_workers trips at a time, printing each trip's output in trip order, then choice_set_summary per
-	groups over all trips that didn't raise, with the run time (H:MM:SS). A trip that raises is skipped.
-	Returns (choice sets, that summary).
-	"""
-	start = time.perf_counter()
-	stdout = ThreadStdout(sys.stdout)
-
-	def choice_set_one(trip):
-		"""One trip's choice set, buffering its prints. Returns (output, choice set or None)."""
-		stdout.local.buffer = io.StringIO()
-		otp.client.trace.id = f"trip_id={trip['trip_id']}"
+def _choice_set_one(trip, config):
+	"""One trip's choice set, buffering its prints. Returns (output, choice set or None)."""
+	buffer = io.StringIO()
+	otp.client.trace.id = f"trip_id={trip['trip_id']}"
+	with redirect_stdout(buffer):
 		try:
 			#Print trip details
 			print(f"\n\n-------------------------------------------------------------------------------------------------------------------")
@@ -68,17 +61,26 @@ def generate_choice_sets(trips, config, max_workers=1, groups=None):
 		except Exception as exc:
 			print(f"Skipping trip_id {trip['trip_id']} due to unexpected error: {exc}")
 			choice_set = None
-		finally:
-			output = stdout.local.buffer.getvalue()
-			stdout.local.buffer = None
-			otp.client.trace.id = None
-		return output, choice_set
+	return buffer.getvalue(), choice_set
 
-	# Trips are independent and I/O-bound on OTP, hence threads. map() yields in trip order.
+
+def generate_choice_sets(trips, config, max_workers=1, groups=None):
+	"""
+	Choice sets for trips (dicts of trip_choice_set's arguments except config), concatenated in trip order.
+	Runs max_workers trips at a time in worker processes, printing each trip's output in trip order, then
+	choice_set_summary per groups over all trips that didn't raise, with the run time (H:MM:SS). A trip that
+	raises is skipped. Returns (choice sets, that summary).
+	"""
+	start = time.perf_counter()
+
+	# Processes, not threads: each trip's Python work (parsing OTP responses, pandas) would otherwise share one
+	# core under the GIL. Linux forks, so callers need no __main__ guard; elsewhere (no safe fork) workers import
+	# the caller's script, which then needs one. map() yields in trip order.
 	choice_sets = []
 	trip_ids = []  # trips that didn't raise, incl. those without any alternative
-	with redirect_stdout(stdout), ThreadPoolExecutor(max_workers=max_workers) as executor:
-		for trip, (output, choice_set) in zip(trips, executor.map(choice_set_one, trips)):
+	context = multiprocessing.get_context("fork" if sys.platform == "linux" else None)
+	with ProcessPoolExecutor(max_workers=max_workers, mp_context=context) as executor:
+		for trip, (output, choice_set) in zip(trips, executor.map(_choice_set_one, trips, repeat(config))):
 			print(output, end="")
 			if choice_set is not None:
 				choice_sets.append(choice_set)

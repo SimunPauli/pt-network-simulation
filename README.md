@@ -49,7 +49,8 @@ trip = dict(
 )
 choice_set = trip_choice_set(**trip, config=config)
 
-# Several trips, 8 at a time; prints and returns their choice_set_summary, with the run time
+# Several trips, 8 at a time in worker processes; prints and returns their choice_set_summary, with the run time
+# (on Windows/macOS, call it under `if __name__ == "__main__":`, see below)
 choice_sets, summary = generate_choice_sets([trip, ...], config, max_workers=8)
 ```
 
@@ -111,7 +112,9 @@ OTP's stay-seated (interlined) legs are merged into one leg.
 ### `generate_choice_sets(trips, config, max_workers=1, groups=None)`
 
 `trips` is a list of dicts of `trip_choice_set`'s arguments except `config`. Runs `max_workers` trips at a time
-(threads; the work is OTP requests). Each trip's output (its choice set and alternative count) is printed in
+in worker processes (so the Python side isn't limited to one core by the GIL; `trips` and `config` must be
+picklable). On Linux the workers are forked, so nothing else is needed; on Windows and macOS they import the
+calling script, so call it there under `if __name__ == "__main__":`. Each trip's output (its choice set and alternative count) is printed in
 trip order, not interleaved. A trip that raises is printed as skipped and left out. Each trip's OTP requests
 carry the correlation ID `trip_id=<trip_id>`. Finally prints `choice_set_summary` (per `groups`, if given) over
 all trips that didn't raise, including those without any alternative, plus a `run_time` column (H:MM:SS).

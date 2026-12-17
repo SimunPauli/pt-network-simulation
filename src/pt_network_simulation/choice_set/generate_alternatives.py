@@ -263,10 +263,11 @@ def _groups(trip_choice_set, key_columns, route=lambda mode, name: name):
 	return trip_choice_set["alt_id"].map(lambda alt_id: first_alt[keys[alt_id]] if alt_id in keys else alt_id)
 
 
-def build_choice_set(trip_id, candidates, key_columns, depart_dt, chosen_legs=None):
+def build_choice_set(trip_id, candidates, key_columns, depart_dt, chosen_legs=None, arrive_dt=None):
 	"""
-	One itinerary per alternative: per key, the candidate with the least gap to depart_dt plus waiting
-	(ties to less waiting), ordered by that score. chosen_legs, if given, is alt_id 0 (else alt_ids start
+	One itinerary per alternative: per key, the candidate with the least gap plus waiting (ties to less
+	waiting), ordered by that score. The gap is between its start and depart_dt, or with arrive_dt between
+	its end and arrive_dt. chosen_legs, if given, is alt_id 0 (else alt_ids start
 	at 1); if it has a transit leg, it replaces the candidates sharing its key, and coverage and
 	coverage_round columns are added. coverage_round: the search_round of the best-scoring candidate with
 	the chosen key, else of the first alternative of its line_group; empty if uncovered. Columns
@@ -280,12 +281,13 @@ def build_choice_set(trip_id, candidates, key_columns, depart_dt, chosen_legs=No
 
 	if not candidates.empty:
 		#Remove duplicates
-		starts = pd.to_datetime(candidates.groupby("iteration_id")["start_trip"].first(), utc=True)
+		column, dt = ("start_trip", depart_dt) if arrive_dt is None else ("end_trip", arrive_dt)
+		times = pd.to_datetime(candidates.groupby("iteration_id")[column].first(), utc=True)
 		# Minutes between each leg and the previous one's end, summed per itinerary
 		legs = candidates.sort_values(["iteration_id", "leg_id"])
 		waits = (legs["start_leg"] - legs.groupby("iteration_id")["end_leg"].shift()).groupby(legs["iteration_id"]).sum() / 60000
 		itineraries = pd.DataFrame({"key": pd.Series(_itinerary_keys(candidates, key_columns))})
-		itineraries["gap"] = (starts - pd.to_datetime(depart_dt, utc=True)).abs().dt.total_seconds() / 60
+		itineraries["gap"] = (times - pd.to_datetime(dt, utc=True)).abs().dt.total_seconds() / 60
 		itineraries["wait"] = waits
 		itineraries["score"] = itineraries["gap"] + itineraries["wait"]
 		itineraries["search_round"] = candidates.groupby("iteration_id")["search_round"].first()
@@ -321,9 +323,11 @@ def build_choice_set(trip_id, candidates, key_columns, depart_dt, chosen_legs=No
 	return trip_choice_set
 
 
-def trip_candidates(trip_id, origin, destination, depart_dt, access_mode, egress_mode, config, chosen_legs=None):
+def trip_candidates(trip_id, origin, destination, depart_dt, access_mode, egress_mode, config, chosen_legs=None,
+                    arrive_dt=None):
 	"""
-	The trip's OTP itineraries plus those of search_rounds, in round_order: the exclude_stops and
+	The trip's OTP itineraries (searched around depart_dt or arrive_dt, the other None, as
+	otp.client.load_all_candidates) plus those of search_rounds, in round_order: the exclude_stops and
 	exclude_routes steps' rounds, one round per fixed_costs entry, the random_costs rounds (each random
 	kind seeded per trip by its "seed" and trip_id), one round per only_modes entry (only those transit
 	modes) and each exclude_targeted chain's rounds ("all", "first" or "last" legs' routes peeled).
@@ -340,11 +344,12 @@ def trip_candidates(trip_id, origin, destination, depart_dt, access_mode, egress
 		print_query=request.get("print_query", False),
 		debug_profile=settings["debug_profile"],
 	)
-	trip_query = dict(origin=origin, destination=destination, depart_dt=depart_dt,
+	trip_query = dict(origin=origin, destination=destination, depart_dt=depart_dt, arrive_dt=arrive_dt,
 		access_mode=access_mode, egress_mode=egress_mode)
 
-	direct = otp.client.request_direct_leg(origin, destination, "WALK", depart_dt, otp_url=request["otp_url"],
-	                                       request_timeout=request["request_timeout"])
+	# A walk's distance doesn't depend on the time, so either does
+	direct = otp.client.request_direct_leg(origin, destination, "WALK", depart_dt if depart_dt is not None else arrive_dt,
+	                                       otp_url=request["otp_url"], request_timeout=request["request_timeout"])
 	direct_km = None if direct.empty else direct.groupby("iteration_id")["distance_km"].sum().min()
 	max_duration = None  # set from the base query's fastest itinerary
 	def query(**arguments):
@@ -388,16 +393,20 @@ def trip_candidates(trip_id, origin, destination, depart_dt, access_mode, egress
 	return search_rounds(query, candidates_init, chosen_legs, rounds), direct_km
 
 
-def trip_choice_set(trip_id, origin, destination, depart_dt, access_mode, egress_mode, config, chosen_legs=None):
+def trip_choice_set(trip_id, origin, destination, depart_dt, access_mode, egress_mode, config, chosen_legs=None,
+                    arrive_dt=None):
 	"""
 	The trip's choice set: build_choice_set over trip_candidates' itineraries, direct_walk_km after
-	trip_id. Alternatives are ranked by their gap to the chosen itinerary's start, else to depart_dt.
+	trip_id. Searched around depart_dt or arrive_dt (the other None). Alternatives are ranked by their gap
+	to the chosen itinerary's start (with depart_dt) or end (with arrive_dt), else to depart_dt/arrive_dt.
 	"""
 	candidates, direct_km = trip_candidates(trip_id, origin, destination, depart_dt, access_mode, egress_mode,
-		config, chosen_legs)
-	start = depart_dt if chosen_legs is None else chosen_legs["start_trip"].iloc[0]
+		config, chosen_legs, arrive_dt)
+	if chosen_legs is not None:
+		depart_dt = None if depart_dt is None else chosen_legs["start_trip"].iloc[0]
+		arrive_dt = None if arrive_dt is None else chosen_legs["end_trip"].iloc[-1]
 	choice_set = build_choice_set(trip_id, candidates, ALTERNATIVE_KEYS[config["choice_set"]["alternative_key"]],
-		start, chosen_legs)
+		depart_dt, chosen_legs, arrive_dt)
 	choice_set.insert(1, "direct_walk_km", direct_km)
 	return choice_set
 

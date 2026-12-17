@@ -46,7 +46,8 @@ def _choice_set_one(trip, config):
 			print(f"Destination (lat lon): {_location(trip['destination'])}")
 			chosen_legs = trip.get("chosen_legs")
 			arrival = "" if chosen_legs is None else f". Chosen arrival: {chosen_legs['end_trip'].iloc[-1]}"
-			print(f"Depart: {trip['depart_dt']:%Y-%m-%dT%H:%M:%S%z}{arrival}.")
+			label, key = ("Depart", "depart_dt") if trip.get("arrive_dt") is None else ("Arrive", "arrive_dt")
+			print(f"{label}: {trip[key]:%Y-%m-%dT%H:%M:%S%z}{arrival}.")
 
 			#Run choice-set generation
 			choice_set = trip_choice_set(**trip, config=config)

@@ -71,7 +71,8 @@ def stop_location(stop_id: str) -> dict:
 def graphql_json_request(
 		origin: dict,
 		destination: dict,
-		depart_dt: pd.Timestamp,
+		depart_dt: Optional[pd.Timestamp] = None,
+		arrive_dt: Optional[pd.Timestamp] = None,
 		access_mode: Optional[Any] = None,
 		egress_mode: Optional[Any] = None,
 		transit_reluctances: Optional[dict] = None,
@@ -98,6 +99,11 @@ def graphql_json_request(
 		direct: Optional[list] = None,
 		debug_profile: str = "LIST_ALL",
 ) -> requests.Response:
+	# OTP takes one: depart at or after depart_dt, or arrive at or before arrive_dt
+	if (depart_dt is None) == (arrive_dt is None):
+		raise ValueError("Give exactly one of depart_dt and arrive_dt")
+	date_time = {"earliestDeparture": depart_dt} if depart_dt is not None else {"latestArrival": arrive_dt}
+
 	# Determine which optional features are being used
 	has_pagination = any(x is not None for x in [before, last, after, first])
 	has_search_window = search_window is not None
@@ -120,9 +126,7 @@ def graphql_json_request(
 	variables = {
 		"origin": {"location": origin},
 		"destination": {"location": destination},
-		"dateTime": {
-			"earliestDeparture": depart_dt.strftime("%Y-%m-%dT%H:%M:%S%z")
-		},
+		"dateTime": {key: dt.strftime("%Y-%m-%dT%H:%M:%S%z") for key, dt in date_time.items()},
 		"modes": {
 			"directOnly": direct_only,
 			"transitOnly": transit_only,
@@ -319,9 +323,15 @@ def build_graphql_query(
 # so load_all_candidates asks for more than any search window holds
 MAX_ITINERARIES = 1000
 
+# OTP's arrive-by search spans departures from latestArrival - searchWindow - its lower bound on the travel time,
+# so it misses itineraries arriving early in the window that are slower than that bound. Widened by this, it finds
+# those up to this much slower.
+ARRIVE_BY_EXTRA_WINDOW = pd.Timedelta(hours=2)
+
 def load_all_candidates(origin: dict,
                         destination: dict,
-                        depart_dt: pd.Timestamp,
+                        depart_dt: pd.Timestamp | None = None,
+                        arrive_dt: pd.Timestamp | None = None,
                         access_mode=None,
                         egress_mode=None,
                         modes_json: list | None = None,
@@ -341,20 +351,21 @@ def load_all_candidates(origin: dict,
                         print_query: bool = False,
                         debug_profile: str = "LIST_ALL"):
 	"""
-	Fetch all OTP itineraries starting within ± search_window of depart_dt, in one request.
+	Fetch all OTP itineraries starting within ± search_window of depart_dt, or ending within ± search_window
+	of arrive_dt (give one), in one request.
 
 	Returns:
 		DataFrame with columns: iteration_id, leg_id, start_trip, end_trip, mode,
 		route_short_name, distance_km, duration_min, and other leg attributes.
 	"""
 	search_delta = pd.Timedelta(search_window)
-	window_start = depart_dt - search_delta
-	window_end = depart_dt + search_delta
+	extra_window = pd.Timedelta(0) if arrive_dt is None else ARRIVE_BY_EXTRA_WINDOW
 
 	response_data = graphql_json_request(
 		origin=origin,
 		destination=destination,
-		depart_dt=window_start,
+		depart_dt=None if depart_dt is None else depart_dt - search_delta,
+		arrive_dt=None if arrive_dt is None else arrive_dt + search_delta,
 		access_mode=access_mode,
 		egress_mode=egress_mode,
 		modes_json=modes_json,
@@ -370,7 +381,7 @@ def load_all_candidates(origin: dict,
 		transfer_cost=transfer_cost,
 		direct_only=False,
 		transit_only=True,
-		search_window=(2 * search_delta).isoformat(),
+		search_window=(2 * search_delta + extra_window).isoformat(),
 		first=MAX_ITINERARIES,
 		url=otp_url,
 		print_query=print_query,
@@ -382,10 +393,11 @@ def load_all_candidates(origin: dict,
 
 	otp_candidates_df = json_to_df(response_data)
 
-	# LIST_ALL also returns itineraries starting outside the window (tagged outside-search-window)
+	# LIST_ALL also returns itineraries outside the window (depart-at ones tagged outside-search-window)
 	if not otp_candidates_df.empty:
-		start = pd.to_datetime(otp_candidates_df["start_trip"], utc=True)  # compared tz-aware, so any depart_dt zone works
-		otp_candidates_df = otp_candidates_df[start.between(window_start, window_end)].reset_index(drop=True)
+		column, center_dt = ("start_trip", depart_dt) if arrive_dt is None else ("end_trip", arrive_dt)
+		time = pd.to_datetime(otp_candidates_df[column], utc=True)  # compared tz-aware, so any zone works
+		otp_candidates_df = otp_candidates_df[time.between(center_dt - search_delta, center_dt + search_delta)].reset_index(drop=True)
 
 	return otp_candidates_df
 

@@ -57,13 +57,14 @@ choice_sets, summary = generate_choice_sets([trip, ...], config, max_workers=8)
 The package is a library with no command line: each survey writes its own adapter that turns its trips (and
 chosen itineraries, if any) into `trip_choice_set` arguments.
 
-### `trip_choice_set(trip_id, origin, destination, depart_dt, access_mode, egress_mode, config, chosen_legs=None)`
+### `trip_choice_set(trip_id, origin, destination, depart_dt, access_mode, egress_mode, config, chosen_legs=None, arrive_dt=None)`
 
 | Argument | Description |
 |---|---|
 | `trip_id` | The trip's id, written to the output; with each random kind's `seed`, it seeds that kind's draws |
 | `origin`, `destination` | OTP `PlanLocationInput`: `otp.client.coordinate_location(lat, lon)` or `otp.client.stop_location(stop_gtfs_id)` |
-| `depart_dt` | Timezone-aware `pd.Timestamp`; itineraries are searched within ± `choice_set.search_window` of it |
+| `depart_dt` | Timezone-aware `pd.Timestamp`; itineraries starting within ± `choice_set.search_window` of it are searched. `None` to search by `arrive_dt` only |
+| `arrive_dt` | Optional, instead of `depart_dt`: timezone-aware `pd.Timestamp`; itineraries ending within ± `choice_set.search_window` of it are searched |
 | `access_mode`, `egress_mode` | OTP `PlanAccessMode`/`PlanEgressMode`, e.g. `"WALK"` |
 | `config` | See "Configuration" |
 | `chosen_legs` | Optional: the chosen itinerary, one row per leg (see below) |
@@ -73,7 +74,8 @@ chosen itineraries, if any) into `trip_choice_set` arguments.
 The chosen itinerary becomes `alt_id` 0. Columns:
 
 - Always: `leg_id` (leg order), `mode` (OTP mode), and `start_trip` (the itinerary's start: alternatives are
-  ranked by their gap to it instead of to `depart_dt`).
+  ranked by their gap to it instead of to `depart_dt`); with `arrive_dt` also `end_trip` (likewise, instead of
+  `arrive_dt`).
 - If any leg is transit (a mode not in `otp.client.STREET_MODES`): `iteration_id` (one value for all its legs)
   and the `alternative_key` columns: `route_short_name`; for `routes_stops` also `from` and `to`; for `trip`
   also `start_leg`. Candidates sharing its key are dropped (the chosen itinerary is that alternative), and
@@ -87,7 +89,7 @@ Other output columns are kept if present and left empty otherwise (e.g. a car tr
 ### Output
 
 One row per leg; alternatives in order of their score (minutes between their start and the chosen start, or
-`depart_dt` without one, plus their waiting). Itineraries walking at least as far as the direct walk, minus `DIRECT_WALK_MARGIN_KM` (10 m), are dropped,
+`depart_dt` without one, plus their waiting; with `arrive_dt`, between their end and the chosen end or `arrive_dt`). Itineraries walking at least as far as the direct walk, minus `DIRECT_WALK_MARGIN_KM` (10 m), are dropped,
 and with `choice_set.max_duration` those taking too long.
 
 | Column | Description |
@@ -161,9 +163,9 @@ except `request.print_query`.
 | `request.otp_url` | GraphQL endpoint of the running OTP instance |
 | `request.request_timeout` | HTTP timeout in seconds for OTP requests |
 | `request.print_query` | Optional, default `false`: print every query and its variables, ready to paste into GraphiQL |
-| `choice_set.search_window` | ISO 8601 duration: time window searched around `depart_dt` |
+| `choice_set.search_window` | ISO 8601 duration: time window searched around `depart_dt` (or `arrive_dt`) |
 | `choice_set.debug_profile` | OTP's itinerary filter debug profile for every query: `LIST_ALL` (also the itineraries OTP's filters remove, tagged in `system_notice_tag`), `OFF` (only those OTP keeps), `LIMIT_TO_SEARCH_WINDOW` (as `LIST_ALL`, within the search window OTP used) or `LIMIT_TO_NUMBER_OF_ITINERARIES` (OTP's first ones, removed included; not meant for paging) |
-| `choice_set.alternative_key` | What makes two itineraries the same alternative, compared over transit legs in order: `routes` (mode + route name), `routes_stops` (also boarding/alighting stop names), `trip` (also departure: every departure is its own alternative). Lines sharing track are separate alternatives, grouped in `line_group` (see "Output"). Of each `alternative_key` group the itinerary with the least gap to the chosen start (or `depart_dt`) plus waiting is kept; the chosen itinerary's group is the chosen itinerary itself |
+| `choice_set.alternative_key` | What makes two itineraries the same alternative, compared over transit legs in order: `routes` (mode + route name), `routes_stops` (also boarding/alighting stop names), `trip` (also departure: every departure is its own alternative). Lines sharing track are separate alternatives, grouped in `line_group` (see "Output"). Of each `alternative_key` group the itinerary with the least score (see "Output") is kept; the chosen itinerary's group is the chosen itinerary itself |
 | `choice_set.max_duration` | Optional, default `null` (no limit): `{"factor": 2, "minutes": 30}` drops itineraries of every round taking longer than `factor` × the plain query's fastest itinerary + `minutes` (start to end of trip). Bus-only or exclusion rounds otherwise find absurdly long detours; the chosen itinerary is never dropped |
 | `choice_set.exclude_stops` | Extra alternatives from re-querying with stops excluded: `steps` run in order, each `rounds` queries excluding `stops_per_round` stop ids (no boarding/alighting, passing through allowed) drawn at random from the boarding/alighting stops of the chosen itinerary and all candidates so far, drawn anew each round but never a set of stops an earlier round excluded (across steps); a round with no such set left is skipped. Draws are seeded per trip by `seed` and `trip_id`, so runs are reproducible. A step's optional `pass` (default 1) runs it at the setting's `pass`-th listing in `round_order`, e.g. `2` for a second pass after `exclude_targeted` that also draws from its itineraries. `[]` (or `steps: []`) disables it |
 | `choice_set.exclude_routes` | As `exclude_stops`, with routes: `steps` of `rounds` queries, each excluding `routes_per_round` route ids (their trips are not used at all) drawn from the routes of the chosen itinerary and all candidates so far. `[]` (or `steps: []`) disables it |
@@ -177,10 +179,14 @@ except `request.print_query`.
 
 `pt_network_simulation.otp.client` queries OTP's `planConnection` GraphQL API and can be used on its own:
 
-- `load_all_candidates(origin, destination, depart_dt, ...)`: all itineraries starting within ± `search_window`
-  of `depart_dt`, from one OTP search over that window (uncapped: OTP crops a capped response without saying
-  so). Itineraries starting outside it, which `LIST_ALL` also returns, are dropped. Returns one row per leg
-  (`otp.parser.json_to_df`). Besides the access/egress modes it takes:
+- `load_all_candidates(origin, destination, depart_dt=None, arrive_dt=None, ...)`: all itineraries starting
+  within ± `search_window` of `depart_dt`, or ending within ± `search_window` of `arrive_dt` (give one), from one
+  OTP search over that window (uncapped: OTP crops a capped response without saying so). Itineraries outside
+  it, which `LIST_ALL` also returns, are dropped. OTP's
+  arrive-by search spans *departures*, from `latestArrival` − window − its lower bound on the travel time, so it
+  misses slower itineraries arriving early in the window; `ARRIVE_BY_EXTRA_WINDOW` (2 h) widens it so
+  itineraries up to that much slower are found. Returns one row per leg (`otp.parser.json_to_df`). Besides the
+  access/egress modes it takes:
   - `modes_json`: transit modes, as `[{"mode": "BUS"}, ...]` (default `DEFAULT_TRANSIT_MODES`)
   - `route_short_name` (include) and `via_stopids`
   - `exclude_stopids`: no boarding/alighting at those stops; trips may pass through (the fork's `excludeStops`)
